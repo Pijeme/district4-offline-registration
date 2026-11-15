@@ -1,0 +1,15 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="theme-color" content="#0a2349">
+  <title>{% block title %}IOWO Offline Registration{% endblock %}</title>
+  <link rel="icon" href="{{ url_for('static',filename='img/logo.png') }}">
+  <link rel="stylesheet" href="{{ url_for('static',filename='offline.css') }}">
+</head>
+<body>
+  <main class="app-main">{% block content %}{% endblock %}</main>
+  <footer class="offline-footer event-no-print">IOWO District 4 · Offline registration · Your data is saved on the laptop</footer>
+</body>
+</html>

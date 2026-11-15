@@ -1,0 +1,105 @@
+param(
+    [ValidateSet('Inspect','Start','Firewall','Printers','Clients')][string]$Action='Inspect',
+    [int]$SecurePort=5443,
+    [int]$SetupPort=5080,
+    [string]$HotspotAddress='',
+    [string]$ProgramPath=''
+)
+$ErrorActionPreference='Stop'
+$OutputEncoding=[Console]::OutputEncoding=New-Object System.Text.UTF8Encoding($false)
+if ($Action -eq 'Printers') {
+    try {
+        $printers=@(Get-CimInstance Win32_Printer | Select-Object Name,Default,WorkOffline,PrinterStatus)
+        @{ok=$true;printers=$printers} | ConvertTo-Json -Depth 5 -Compress
+    } catch { @{ok=$false;error='Windows printer information is unavailable.'} | ConvertTo-Json -Compress }
+    exit
+}
+if ($Action -eq 'Firewall') {
+    $parsedAddress=$null
+    if (-not [Net.IPAddress]::TryParse($HotspotAddress,[ref]$parsedAddress) -or $parsedAddress.AddressFamily -ne [Net.Sockets.AddressFamily]::InterNetwork) { throw 'Choose a valid detected hotspot IPv4 address.' }
+    $matchingAddress=Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -eq $HotspotAddress }
+    if (-not $matchingAddress) { throw 'This address does not belong to the laptop.' }
+    $resolvedProgram=(Resolve-Path -LiteralPath $ProgramPath).Path
+    $ruleName='IOWO Offline Registration - Local Hotspot'
+    $oldRule=Get-NetFirewallRule -DisplayName $ruleName -ErrorAction SilentlyContinue
+    if ($oldRule) { $oldRule | Remove-NetFirewallRule }
+    New-NetFirewallRule -DisplayName $ruleName -Direction Inbound -Action Allow -Protocol TCP -LocalPort @($SecurePort,$SetupPort) -LocalAddress $HotspotAddress -RemoteAddress LocalSubnet -Program $resolvedProgram -Profile Any | Out-Null
+    @{ok=$true;message='Local hotspot firewall rule configured.'} | ConvertTo-Json -Compress
+    exit
+}
+function Await-Operation($Operation,$ResultType) {
+    $method=[System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object { $_.Name -eq 'AsTask' -and $_.IsGenericMethod -and $_.GetGenericArguments().Count -eq 1 -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' } | Select-Object -First 1
+    $task=$method.MakeGenericMethod($ResultType).Invoke($null,@($Operation))
+    if (-not $task.Wait(20000)) { throw 'Windows did not finish preparing the hotspot in time.' }
+    return $task.Result
+}
+try {
+    Add-Type -AssemblyName System.Runtime.WindowsRuntime
+    $null=[Windows.Networking.Connectivity.NetworkInformation,Windows.Networking.Connectivity,ContentType=WindowsRuntime]
+    $null=[Windows.Networking.NetworkOperators.NetworkOperatorTetheringManager,Windows.Networking.NetworkOperators,ContentType=WindowsRuntime]
+    $null=[Windows.Networking.NetworkOperators.NetworkOperatorTetheringOperationResult,Windows.Networking.NetworkOperators,ContentType=WindowsRuntime]
+    $profiles=@([Windows.Networking.Connectivity.NetworkInformation]::GetConnectionProfiles())
+    $internet=[Windows.Networking.Connectivity.NetworkInformation]::GetInternetConnectionProfile()
+    if ($internet) { $profiles=@($internet)+@($profiles | Where-Object { $_.ProfileName -ne $internet.ProfileName }) }
+    $manager=$null
+    $fallback=$null
+    $capability='NoConnectionProfile'
+    foreach ($profile in $profiles) {
+        try {
+            $candidate=[Windows.Networking.NetworkOperators.NetworkOperatorTetheringManager]::CreateFromConnectionProfile($profile)
+            $capability=[string][Windows.Networking.NetworkOperators.NetworkOperatorTetheringManager]::GetTetheringCapabilityFromConnectionProfile($profile)
+            if ([string]$candidate.TetheringOperationalState -eq 'On') { $manager=$candidate;break }
+            if (-not $fallback -and $capability -eq 'Enabled') { $fallback=$candidate }
+        } catch { }
+    }
+    if (-not $manager) { $manager=$fallback }
+    if (-not $manager) { throw "Windows hotspot control is unavailable ($capability). Open Mobile hotspot settings, turn it on, and click Retry preparation. A completely disconnected upstream adapter may need manual preparation." }
+    $alreadyOn=([string]$manager.TetheringOperationalState -eq 'On')
+    if ($Action -eq 'Start' -and -not $alreadyOn) {
+        $result=Await-Operation ($manager.StartTetheringAsync()) ([Windows.Networking.NetworkOperators.NetworkOperatorTetheringOperationResult])
+        if ([string]$result.Status -ne 'Success') { throw "Windows could not start the hotspot: $($result.Status). $($result.AdditionalErrorMessage)" }
+    }
+    $isOn=([string]$manager.TetheringOperationalState -eq 'On')
+    if ($Action -eq 'Clients') {
+        # Read the actual Wi-Fi associations, including phones with no browser open.
+        # Do not enable the hotspot, request its password, or inspect firewall rules.
+        $devices=@()
+        if ($isOn) {
+            $null=[Windows.Networking.NetworkOperators.NetworkOperatorTetheringClient,Windows.Networking.NetworkOperators,ContentType=WindowsRuntime]
+            $devices=@(foreach ($client in $manager.GetTetheringClients()) {
+                $hostNames=@(foreach ($hostName in $client.HostNames) { [string]$hostName.DisplayName })
+                @{mac=[string]$client.MacAddress;hostnames=$hostNames}
+            })
+        }
+        @{ok=$true;hotspot_on=$isOn;count=$devices.Count;devices=$devices} | ConvertTo-Json -Depth 5 -Compress
+        exit
+    }
+    $configuration=$manager.GetCurrentAccessPointConfiguration()
+    $addresses=@()
+    $attempts=if ($Action -eq 'Start' -and $isOn) { 16 } else { 1 }
+    for ($attempt=0;$attempt -lt $attempts;$attempt++) {
+        $adapters=@(Get-NetAdapter -IncludeHidden | Where-Object { $_.Status -eq 'Up' -and $_.InterfaceDescription -match 'Wi-Fi Direct|WiFi Direct|Wireless.*Virtual' })
+        $addresses=@(foreach ($adapter in $adapters) {
+            Get-NetIPAddress -InterfaceIndex $adapter.ifIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object { $_.IPAddress -notlike '169.254.*' -and $_.IPAddress -ne '127.0.0.1' } | Select-Object IPAddress,InterfaceAlias,PrefixLength
+        })
+        if ($addresses.Count -gt 0) { break }
+        Start-Sleep -Milliseconds 500
+    }
+    $firewallReady=$false
+    $rule=Get-NetFirewallRule -DisplayName 'IOWO Offline Registration - Local Hotspot' -ErrorAction SilentlyContinue
+    if ($rule -and $addresses.Count -gt 0) {
+        $ruleAddresses=@($rule | Get-NetFirewallAddressFilter | Select-Object -ExpandProperty LocalAddress)
+        $rulePorts=@($rule | Get-NetFirewallPortFilter | Select-Object -ExpandProperty LocalPort)
+        $firewallReady=($ruleAddresses -contains $addresses[0].IPAddress -and $rulePorts -contains [string]$SecurePort -and $rulePorts -contains [string]$SetupPort)
+        if ($ProgramPath) {
+            $rulePrograms=@($rule | Get-NetFirewallApplicationFilter | Select-Object -ExpandProperty Program)
+            $firewallReady=($firewallReady -and $rulePrograms -contains $ProgramPath)
+        }
+    }
+    # Password is returned only to the local launcher to construct its Wi-Fi QR.
+    # The launcher never writes this response or password into its diagnostics log.
+    $wifiPassword=if ($Action -eq 'Start') { $configuration.Passphrase } else { '' }
+    @{ok=$isOn;already_on=$alreadyOn;state=[string]$manager.TetheringOperationalState;ssid=$configuration.Ssid;password=$wifiPassword;addresses=$addresses;clients=$manager.ClientCount;max_clients=$manager.MaxClientCount;firewall_ready=$firewallReady} | ConvertTo-Json -Depth 5 -Compress
+} catch {
+    @{ok=$false;error=$_.Exception.Message;addresses=@()} | ConvertTo-Json -Depth 5 -Compress
+}

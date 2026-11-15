@@ -1,0 +1,2016 @@
+"""IOWO District 4 offline registration: one laptop database, many phone browsers.
+
+The event functions below are adapted from website commit 5b60033. No AI,
+Google Sheets, Drive, meal scanner, or automatic online synchronization runs here.
+"""
+from __future__ import annotations
+
+import base64
+import hashlib
+import hmac
+import io
+import ipaddress
+import json
+import os
+import re
+import secrets
+import shutil
+import sqlite3
+import sys
+import tempfile
+import threading
+import time
+import uuid
+import zipfile
+from contextlib import closing, contextmanager
+from datetime import date, datetime, timedelta, timezone
+from functools import wraps
+from pathlib import Path
+from urllib.parse import urlsplit
+
+import requests
+from flask import (Flask, abort, flash, g, jsonify, redirect, render_template,
+                   render_template_string, request, send_file, session, url_for)
+from werkzeug.security import check_password_hash, generate_password_hash
+from flask.sessions import SecureCookieSessionInterface
+
+import registration_sync as exchange
+
+APP_ROOT = Path(getattr(sys, '_MEIPASS', Path(__file__).resolve().parent))
+DEFAULT_DATA = Path(os.environ.get('IOWO_DATA_DIR') or
+                    Path(os.environ.get('LOCALAPPDATA', Path.home())) / 'IOWO District4 Offline')
+PH_TZ = timezone(timedelta(hours=8))
+CCM_BASE_URL = 'https://iowod4tool.coresite.pro/ccm'
+EVENT_TYPES = ('District Convention', 'Youth Convention')
+EVENT_PRINT_WIDTH_MM, EVENT_PRINT_HEIGHT_MM = 100, 148
+EVENT_HARVEST_THEME = 'The Urgent Call For The Great Harvest'
+EVENT_HARVEST_SCRIPTURE = 'Matt. 9:35–38'
+EVENT_HARVEST_TEMPLATE = 'event/harvest-convention-2026-template.png'
+EVENT_REGISTRATION_OPENS_AT = datetime(2000, 1, 1, tzinfo=timezone.utc)
+EVENT_REGISTRATION_POSTER = 'event/general-convention-registration-opening.jpg'
+_settings_lock = threading.RLock()
+_initialize_lock = threading.Lock()
+_transfer_lock = threading.Lock()
+_record_locks = {}
+_record_locks_guard = threading.Lock()
+
+
+class CCMStorageError(RuntimeError):
+    pass
+
+
+def data_path(name=''):
+    root = Path(app.config.get('DATA_DIR', DEFAULT_DATA)) if 'app' in globals() else DEFAULT_DATA
+    root.mkdir(parents=True, exist_ok=True)
+    return str(root / name)
+
+
+def save_settings(settings):
+    with _settings_lock:
+        path = Path(data_path('settings.json'))
+        temporary = path.with_suffix('.'+uuid.uuid4().hex+'.tmp')
+        temporary.write_text(json.dumps(settings, indent=2), encoding='utf-8')
+        os.replace(temporary, path)
+
+
+def load_settings():
+    with _settings_lock:
+        path = Path(data_path('settings.json'))
+        if not path.exists():
+            settings = dict(secret_key=secrets.token_hex(32), laptop_id=uuid.uuid4().hex,
+                            admin_password_hash='', website_url='https://iowod4tool.coresite.pro',
+                            website_token='', hotspot_name='', port=5443)
+            save_settings(settings)
+        return json.loads(path.read_text(encoding='utf-8'))
+
+
+app = Flask(__name__, static_folder=str(APP_ROOT/'static'), template_folder=str(APP_ROOT/'templates'))
+app.config.update(DATA_DIR=str(DEFAULT_DATA), DATABASE=str(DEFAULT_DATA/'registration.db'),
+                  SECRET_KEY=load_settings()['secret_key'], MAX_CONTENT_LENGTH=13*1024*1024,
+                  SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE='Lax', SESSION_COOKIE_SECURE=True,
+                  TRUSTED_HOSTS=['localhost', '127.0.0.1'], PERMANENT_SESSION_LIFETIME=timedelta(hours=4))
+
+
+class LocalSessionInterface(SecureCookieSessionInterface):
+    """Keep embedded loopback cookies separate from secure phone cookies."""
+    def get_cookie_secure(self, application):
+        return False if request.environ.get('iowo.desktop') else super().get_cookie_secure(application)
+
+    def get_cookie_name(self, application):
+        return 'iowo_workspace' if request.environ.get('iowo.desktop') else super().get_cookie_name(application)
+
+
+app.session_interface = LocalSessionInterface()
+
+
+def utc_now():
+    return datetime.now(timezone.utc)
+
+
+def utc_now_iso():
+    return utc_now().isoformat()
+
+
+def get_db():
+    if '_database' not in g:
+        db = g._database = sqlite3.connect(app.config['DATABASE'], timeout=15)
+        db.row_factory = sqlite3.Row
+        db.execute('PRAGMA busy_timeout=15000')
+        db.execute('PRAGMA foreign_keys=ON')
+    return g._database
+
+
+@app.teardown_appcontext
+def close_connection(exception):
+    db = g.pop('_database', None)
+    if db is not None:
+        db.close()
+
+
+def event_password_matches(value):
+    saved = load_settings().get('admin_password_hash', '')
+    return bool(saved and isinstance(value, str) and check_password_hash(saved, value))
+
+
+def set_admin_password(password):
+    if not isinstance(password, str) or not re.fullmatch(r'[A-Za-z]{6}', password):
+        raise ValueError('Use exactly six letters (A-Z or a-z). Passwords are case-sensitive.')
+    settings = load_settings()
+    settings['admin_password_hash'] = generate_password_hash(password)
+    settings['admin_password_policy'] = 'six-letters-v1'
+    settings['secret_key'] = secrets.token_hex(32)
+    save_settings(settings)
+    app.secret_key = settings['secret_key']
+
+
+def is_cache_developer():
+    # Event configuration belongs exclusively to the online website.
+    return False
+
+
+@contextmanager
+def record_lock(key):
+    with _record_locks_guard:
+        lock = _record_locks.setdefault(key, threading.RLock())
+    with lock:
+        yield
+
+
+def require_laptop():
+    if request.remote_addr not in ('127.0.0.1', '::1'):
+        abort(403, 'Open this control on the laptop itself.')
+
+
+def audit(action, ticket_key='', detail=''):
+    get_db().execute('INSERT INTO offline_activity(occurred_at,action,ticket_key,station,detail) VALUES (?,?,?,?,?)',
+                     (utc_now_iso(), action, ticket_key, request.remote_addr if request else 'laptop', detail[:1000]))
+
+
+def initialize_storage():
+    with _initialize_lock:
+        db = get_db()
+        db.execute('PRAGMA journal_mode=WAL')
+        db.execute('''CREATE TABLE IF NOT EXISTS sheet_accounts_cache (
+            sheet_row INTEGER PRIMARY KEY, name TEXT, age TEXT, sex TEXT,
+            church_address TEXT, position TEXT)''')
+        db.commit()
+        event_tables()
+        exchange.initialize(db)
+        db.executescript('''
+            CREATE TABLE IF NOT EXISTS offline_sync_records (
+                ticket_key TEXT PRIMARY KEY, baseline_json TEXT, remote_revision INTEGER,
+                online_number INTEGER, origin TEXT NOT NULL DEFAULT 'offline',
+                acknowledged_at TEXT NOT NULL DEFAULT '');
+            CREATE TABLE IF NOT EXISTS offline_conflicts (
+                ticket_key TEXT PRIMARY KEY, event_key TEXT NOT NULL, local_json TEXT NOT NULL,
+                remote_json TEXT NOT NULL, fields_json TEXT NOT NULL, created_at TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS offline_upload_operations (
+                ticket_key TEXT NOT NULL, payload_hash TEXT NOT NULL, operation_id TEXT NOT NULL UNIQUE,
+                payload_json TEXT NOT NULL, PRIMARY KEY(ticket_key,payload_hash));
+            CREATE TABLE IF NOT EXISTS offline_sync_batches (
+                key TEXT PRIMARY KEY, kind TEXT NOT NULL, event_key TEXT NOT NULL,
+                payload_json TEXT NOT NULL, created_at TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS offline_activity (
+                id INTEGER PRIMARY KEY, occurred_at TEXT NOT NULL, action TEXT NOT NULL,
+                ticket_key TEXT NOT NULL DEFAULT '', station TEXT NOT NULL DEFAULT '',
+                detail TEXT NOT NULL DEFAULT '');
+        ''')
+
+        db.commit()
+
+
+@app.before_request
+def local_request_checks():
+    if request.method not in ('GET', 'HEAD', 'OPTIONS'):
+        origin = request.headers.get('Origin')
+        if origin and origin != request.host_url.rstrip('/'):
+            abort(403, 'Request must originate from this registration system.')
+    if request.endpoint in ('event_preview','event_save','event_delete_event','activate_local_event','sync_link_event'):
+        return jsonify(ok=False,error='Events are managed on the website. This laptop automatically uses its downloaded active event.'),403
+    setup_check=app.config.get('REGISTRATION_SETUP_CHECK')
+    if setup_check and request.endpoint=='event_details' and not setup_check():
+        abort(409, 'The laptop administrator must finish the required Guided setup steps before accepting registrations.')
+
+
+@app.after_request
+def local_response_headers(response):
+    response.headers['Cache-Control'] = 'private, no-store'
+    response.headers['X-Content-Type-Options'] = 'nosniff'
+    response.headers['Referrer-Policy'] = 'same-origin'
+    if request.method == 'POST' and response.status_code < 400 and (request.endpoint or '').startswith('event_'):
+        audit(request.endpoint, str((request.view_args or {}).get('key', '')))
+        get_db().commit()
+    return response
+
+
+@app.context_processor
+def offline_context():
+    return dict(offline=True, desktop=bool(request.environ.get('iowo.desktop')))
+
+
+@app.get('/')
+def welcome():
+    return render_template('welcome.html', csrf=event_csrf(), active=event_current())
+
+
+@app.get('/healthz')
+def healthz():
+    return jsonify(ok=True, application='IOWO Offline Registration', protocol=1)
+
+
+# Existing website registration functions follow; ownership, review, IDs and
+# manual print/release rules are deliberately retained.
+
+@app.template_filter('ccm_expiration')
+def ccm_expiration(value):
+    try:
+        return date.fromisoformat(value).strftime('%b %d, %Y')
+    except (TypeError, ValueError):
+        return 'Invalid date' if value else 'Not set'
+
+
+
+def ccm_photo(upload):
+    from PIL import Image, ImageOps, UnidentifiedImageError
+    if not upload or not upload.filename:
+        raise ValueError('Take or upload a worker photo.')
+    raw = upload.read(12 * 1024 * 1024 + 1)
+    if len(raw) > 12 * 1024 * 1024:
+        raise ValueError('This photo is too large to upload. Choose it again so the browser can resize it, or take a new photo.')
+    try:
+        import warnings
+        with warnings.catch_warnings():
+            warnings.simplefilter('error', Image.DecompressionBombWarning)
+            with Image.open(io.BytesIO(raw)) as photo:
+                if photo.format not in ('JPEG', 'MPO', 'PNG', 'WEBP'):
+                    raise ValueError('Choose a JPEG, PNG or WebP photo, or use Take photo.')
+                if photo.width * photo.height > 80000000:
+                    raise ValueError('Choose this photo again so the browser can resize it, or take a new photo.')
+                photo.draft('RGB', (1400, 1400))
+                photo = ImageOps.exif_transpose(photo)
+                photo.thumbnail((1400, 1400))
+                photo = photo.convert('RGB')
+                out = io.BytesIO()
+                photo.save(out, 'PNG', compress_level=3)
+                return out.getvalue()
+    except (UnidentifiedImageError, OSError, Image.DecompressionBombWarning, Image.DecompressionBombError):
+        raise ValueError('The photo could not be read. Retake it or choose another image.') from None
+
+
+
+def ccm_churches():
+    # Select explicit public ministry fields, never credentials or birthdays.
+    rows = get_db().execute("""SELECT name,age,sex,church_address FROM sheet_accounts_cache
+        WHERE LOWER(TRIM(position))='pastor' AND TRIM(COALESCE(church_address,''))<>''
+        ORDER BY age,church_address,name""").fetchall()
+    return [{'key': uuid.uuid5(uuid.NAMESPACE_URL, json.dumps(list(r))).hex, 'pastor': r['name'] or '', 'area': r['age'] or '',
+             'church_id': r['sex'] or '', 'address': r['church_address'] or ''} for r in rows]
+
+
+
+def event_tables():
+    db = get_db()
+    db.executescript('''
+        CREATE TABLE IF NOT EXISTS registration_events (
+            id INTEGER PRIMARY KEY, key TEXT NOT NULL UNIQUE, name TEXT NOT NULL UNIQUE,
+            kind TEXT NOT NULL, start_date TEXT NOT NULL, end_date TEXT NOT NULL,
+            theme TEXT NOT NULL, scripture TEXT NOT NULL, background TEXT NOT NULL,
+            active INTEGER NOT NULL DEFAULT 1, next_number INTEGER NOT NULL DEFAULT 1,
+            created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+        CREATE UNIQUE INDEX IF NOT EXISTS registration_one_active_event ON registration_events(active) WHERE active=1;
+        CREATE TABLE IF NOT EXISTS event_attendees (
+            key TEXT PRIMARY KEY, event_id INTEGER NOT NULL REFERENCES registration_events(id),
+            number INTEGER, name TEXT NOT NULL, birthday TEXT NOT NULL, contact TEXT NOT NULL DEFAULT '',
+            area TEXT NOT NULL, church TEXT NOT NULL, address TEXT NOT NULL, pastor TEXT NOT NULL,
+            new_church INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+            photo TEXT NOT NULL DEFAULT '', photo_drive_id TEXT NOT NULL DEFAULT '',
+            complete INTEGER NOT NULL DEFAULT 0, paid INTEGER NOT NULL DEFAULT 0,
+            printed INTEGER NOT NULL DEFAULT 0, released INTEGER NOT NULL DEFAULT 0,
+            revision INTEGER NOT NULL DEFAULT 1, backed_up_revision INTEGER NOT NULL DEFAULT 0,
+            sheet_row INTEGER, cloud_snapshot TEXT NOT NULL DEFAULT '', backup_error TEXT NOT NULL DEFAULT '',
+            UNIQUE(event_id,number));
+        CREATE TABLE IF NOT EXISTS event_request_limits (
+            key TEXT PRIMARY KEY, started REAL NOT NULL, count INTEGER NOT NULL);
+    ''')
+    for table in ('registration_events','event_attendees'):
+        if 'deleted_at' not in {r['name'] for r in db.execute(f'PRAGMA table_info({table})')}:
+            try:
+                db.execute(f"ALTER TABLE {table} ADD COLUMN deleted_at TEXT NOT NULL DEFAULT ''")
+            except sqlite3.OperationalError:
+                if 'deleted_at' not in {r['name'] for r in db.execute(f'PRAGMA table_info({table})')}:
+                    raise
+    if 'id_design' not in {r['name'] for r in db.execute('PRAGMA table_info(registration_events)')}:
+        try:
+            db.execute("ALTER TABLE registration_events ADD COLUMN id_design TEXT NOT NULL DEFAULT 'classic'")
+        except sqlite3.OperationalError:
+            if 'id_design' not in {r['name'] for r in db.execute('PRAGMA table_info(registration_events)')}:
+                raise
+    for column in ('id_drive_id','id_backup_hash'):
+        if column not in {r['name'] for r in db.execute('PRAGMA table_info(event_attendees)')}:
+            try:
+                db.execute(f"ALTER TABLE event_attendees ADD COLUMN {column} TEXT NOT NULL DEFAULT ''")
+            except sqlite3.OperationalError:
+                if column not in {r['name'] for r in db.execute('PRAGMA table_info(event_attendees)')}:
+                    raise
+    if 'physical_printed' not in {r['name'] for r in db.execute('PRAGMA table_info(event_attendees)')}:
+        try:
+            # Legacy printed marks also meant downloaded; require explicit confirmation.
+            db.execute('ALTER TABLE event_attendees ADD COLUMN physical_printed INTEGER NOT NULL DEFAULT 0')
+        except sqlite3.OperationalError:
+            if 'physical_printed' not in {r['name'] for r in db.execute('PRAGMA table_info(event_attendees)')}:
+                raise
+    db.executescript('''
+        CREATE TABLE IF NOT EXISTS event_deletion_queue (
+            key TEXT PRIMARY KEY, event_id INTEGER NOT NULL, payload TEXT NOT NULL,
+            backup_error TEXT NOT NULL DEFAULT '');
+        CREATE TABLE IF NOT EXISTS event_roster_versions (event_id INTEGER PRIMARY KEY, version INTEGER NOT NULL);
+        CREATE INDEX IF NOT EXISTS event_attendee_roster ON event_attendees(event_id,complete,deleted_at,number);
+        CREATE TRIGGER IF NOT EXISTS event_roster_insert AFTER INSERT ON event_attendees BEGIN
+            INSERT INTO event_roster_versions VALUES (NEW.event_id,1)
+            ON CONFLICT(event_id) DO UPDATE SET version=version+1;
+        END;
+        CREATE TRIGGER IF NOT EXISTS event_roster_update AFTER UPDATE OF
+            name,number,area,church,address,photo,complete,paid,printed,physical_printed,released,revision,deleted_at
+            ON event_attendees BEGIN
+            INSERT INTO event_roster_versions VALUES (NEW.event_id,1)
+            ON CONFLICT(event_id) DO UPDATE SET version=version+1;
+        END;
+        CREATE TRIGGER IF NOT EXISTS event_roster_delete AFTER DELETE ON event_attendees BEGIN
+            INSERT INTO event_roster_versions VALUES (OLD.event_id,1)
+            ON CONFLICT(event_id) DO UPDATE SET version=version+1;
+        END;
+        CREATE TRIGGER IF NOT EXISTS event_roster_event AFTER UPDATE ON registration_events BEGIN
+            INSERT INTO event_roster_versions VALUES (NEW.id,1)
+            ON CONFLICT(event_id) DO UPDATE SET version=version+1;
+        END;
+        CREATE TRIGGER IF NOT EXISTS event_roster_cleanup AFTER DELETE ON event_deletion_queue BEGIN
+            INSERT INTO event_roster_versions VALUES (OLD.event_id,1)
+            ON CONFLICT(event_id) DO UPDATE SET version=version+1;
+        END;
+    ''')
+    db.commit()
+
+
+
+def event_admin():
+    # This flag is set only by the password-authenticated loopback gateway.
+    # A phone/header/query parameter cannot set WSGI environment entries.
+    return bool(request.environ.get('iowo.desktop')) or session.get('event_admin_until', 0) > time.time()
+
+
+
+def event_csrf():
+    if not session.get('event_csrf'):
+        session['event_csrf'] = secrets.token_urlsafe(32)
+    return session['event_csrf']
+
+
+
+def event_guard(admin=False, developer=False):
+    if admin and not event_admin():
+        abort(403)
+    if developer and not is_cache_developer():
+        abort(403)
+    supplied = request.headers.get('X-CSRF-Token') or request.form.get('csrf_token', '')
+    if not supplied or not hmac.compare_digest(supplied.encode(), session.get('event_csrf', '').encode()):
+        abort(400, 'Reload Event Registration before trying again.')
+    if request.content_length is not None and request.content_length > 13*1024*1024:
+        abort(413, 'The picture is too large. Choose a picture smaller than 12 MB.')
+
+
+
+def event_limit(label, maximum, seconds):
+    import hashlib
+    key = label + ':' + hashlib.sha256((request.remote_addr or '').encode()).hexdigest()
+    now = time.time()
+    db = get_db()
+    db.execute('''INSERT INTO event_request_limits VALUES (?,?,1) ON CONFLICT(key) DO UPDATE SET
+        count=CASE WHEN started<? THEN 1 ELSE count+1 END,
+        started=CASE WHEN started<? THEN excluded.started ELSE started END''', (key,now,now-seconds,now-seconds))
+    db.commit()
+    if db.execute('SELECT count FROM event_request_limits WHERE key=?', (key,)).fetchone()[0] > maximum:
+        abort(429, 'Too many attempts. Please try again later.')
+
+
+
+def event_asset_path(filename):
+    if not re.fullmatch(r'[a-f0-9]{64}\.png', filename or ''):
+        abort(404)
+    root = Path(data_path('event_assets'))
+    root.mkdir(parents=True, exist_ok=True)
+    return root / filename
+
+
+
+def event_asset_write(body):
+    import hashlib
+    path = event_asset_path(hashlib.sha256(body).hexdigest() + '.png')
+    if not path.exists():
+        temporary = path.with_suffix('.' + uuid.uuid4().hex + '.tmp')
+        try:
+            with temporary.open('wb') as handle:
+                handle.write(body)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temporary, path)
+        finally:
+            temporary.unlink(missing_ok=True)
+    return path.name
+
+
+
+def event_current():
+    return get_db().execute("SELECT * FROM registration_events WHERE active=1 AND deleted_at='' ").fetchone()
+
+
+
+def event_background_path(event):
+    """Use the saved artwork, with a recoverable fallback for the bundled design."""
+    path = event_asset_path(event['background']) if event.get('background') else None
+    if path and path.is_file():
+        return path
+    if event.get('id_design') == 'harvest_2026':
+        bundled = Path(app.static_folder) / EVENT_HARVEST_TEMPLATE
+        if bundled.is_file():
+            return bundled
+    raise CCMStorageError('The ID artwork for this event is missing. Open Admin > Event & backup > '
+                          'Edit event / ID design, then upload the finished ID template picture and save. '
+                          'Registration details and camera capture can still be completed.')
+
+
+
+def event_attendee(key, admin=False, include_deleted=False):
+    if not re.fullmatch(r'[a-f0-9]{32}', key or ''):
+        abort(404)
+    if not event_admin() and (admin or key != session.get('event_registration_key')):
+        abort(403)
+    row = get_db().execute('SELECT * FROM event_attendees WHERE key=?', (key,)).fetchone()
+    if not row or (row['deleted_at'] and not include_deleted):
+        abort(404)
+    return dict(row)
+
+
+
+def event_render_id(event, attendee=None, photo=None, background=None, temporary=False, review=False):
+    """Fill a ready-made template or render the original event layout."""
+    from PIL import Image, ImageDraw, ImageFont, ImageOps, ImageFilter
+    from reportlab.graphics.barcode.qrencoder import QRCode, QRErrorCorrectLevel
+    width, height = 1000, 1500
+    ready_made = event.get('id_design', 'classic') in ('harvest_2026', 'ready_made')
+    if background is None and (event.get('background') or ready_made):
+        background = event_background_path(event).read_bytes()
+    if background:
+        with Image.open(io.BytesIO(background)) as source:
+            card = ImageOps.fit(source.convert('RGB'), (width,height)).convert('RGBA')
+    else:
+        card = Image.new('RGBA', (width,height), '#16284e' if review and ready_made else '#f1e8d3')
+    font_path = str(Path(app.static_folder) / 'ccm' / 'Tinos-Bold.ttf')
+
+    def layout(value, box, initial, minimum, limit, font_file=font_path):
+        available = box[2]-box[0]-20
+        for size in range(initial, minimum-1, -1):
+            font = ImageFont.truetype(font_file,size)
+            lines = []
+            for paragraph in str(value).splitlines() or ['']:
+                line = ''
+                for word in paragraph.split():
+                    pieces = [word]
+                    if font.getlength(word)>available:
+                        pieces, piece = [], ''
+                        for char in word:
+                            if piece and font.getlength(piece+char)>available:
+                                pieces.append(piece)
+                                piece = ''
+                            piece += char
+                        pieces.append(piece)
+                    for piece in pieces:
+                        candidate = (line+' '+piece).strip()
+                        if line and font.getlength(candidate) > available:
+                            lines.append(line)
+                            line = piece
+                        else:
+                            line = candidate
+                if line:
+                    lines.append(line)
+            bounds = [font.getbbox(line,stroke_width=2) for line in lines]
+            heights = [b[3]-b[1] for b in bounds]
+            gap = max(4,round(size*.12))
+            total = sum(heights)+max(0,len(lines)-1)*gap
+            if lines and len(lines) <= limit and total <= box[3]-box[1]-16:
+                return font,lines,bounds,heights,gap,total
+        raise ValueError('Text is too long to print readably: '+str(value)[:65]+'. Shorten it or add suitable line breaks.')
+
+    def text(value, box, initial, minimum=20, limit=2, color='#071e48', theme=False, glow=True, font_file=None):
+        nonlocal card
+        font,lines,bounds,heights,gap,total = layout(value,box,initial,minimum,limit,font_file or font_path)
+        if glow:
+            backing = Image.new('L',card.size,0)
+            ImageDraw.Draw(backing).rounded_rectangle(box,radius=18,fill=145)
+            backing = backing.filter(ImageFilter.GaussianBlur(13))
+            white = Image.new('RGBA',card.size,'white')
+            white.putalpha(backing)
+            card = Image.alpha_composite(card,white)
+        positions, y = [],box[1]+(box[3]-box[1]-total)/2
+        mask = Image.new('L',card.size,0)
+        for line,bound,line_height in zip(lines,bounds,heights):
+            position = ((box[0]+box[2]-(bound[2]-bound[0]))/2-bound[0],y-bound[1])
+            ImageDraw.Draw(mask).text(position,line,font=font,fill=245,stroke_width=4,stroke_fill=245)
+            positions.append(position)
+            y += line_height+gap
+        if glow:
+            white = Image.new('RGBA',card.size,'white')
+            white.putalpha(mask.filter(ImageFilter.GaussianBlur(5)))
+            card = Image.alpha_composite(card,white)
+        draw = ImageDraw.Draw(card)
+        for index,(line,position) in enumerate(zip(lines,positions)):
+            fill = '#740b12' if theme and index == len(lines)-1 else color
+            draw.text(position,line,font=font,fill=fill,stroke_width=2 if theme else 0,stroke_fill='#d5a43c')
+
+    if not ready_made:
+        # A lightly frosted, translucent panel keeps the uploaded background visible.
+        panel_box = (38,28,962,638)
+        frosted = card.crop(panel_box).filter(ImageFilter.GaussianBlur(7))
+        frosted = Image.alpha_composite(frosted,Image.new('RGBA',frosted.size,(255,255,255,100)))
+        panel_mask = Image.new('L',frosted.size,0)
+        ImageDraw.Draw(panel_mask).rounded_rectangle((0,0,frosted.width-1,frosted.height-1),radius=28,fill=255)
+        card.paste(frosted,panel_box[:2],panel_mask)
+        border = Image.new('RGBA',card.size)
+        ImageDraw.Draw(border).rounded_rectangle((38,28,961,637),radius=28,outline=(255,255,255,175),width=2)
+        card = Image.alpha_composite(card,border)
+        organization = 'INTERNATIONAL ONE WAY\nOUTREACH · DISTRICT 4'
+        organization_layout = layout(organization,(0,0,752,118),52,40,2)
+        organization_height = organization_layout[-1]
+        organization_width = max(bound[2]-bound[0] for bound in organization_layout[2])
+        with Image.open(Path(app.static_folder)/'img'/'logo.png') as original:
+            logo = original.convert('RGBA')
+            logo = logo.crop(logo.getbbox())
+            logo.thumbnail((organization_height,organization_height),Image.Resampling.LANCZOS)
+            # Center the actual logo and lettering together, keeping a 14px visual gap.
+            logo_x = round((width-logo.width-14-organization_width)/2)
+            organization_x = logo_x+logo.width+14
+            organization_box = (organization_x-10,48,organization_x+organization_width+10,166)
+            card.alpha_composite(logo,(logo_x,round((organization_box[1]+organization_box[3]-logo.height)/2)))
+        text(organization,organization_box,52,40,2,glow=False)
+        year = date.fromisoformat(event['start_date']).year
+        title = ('General Convention' if event['kind']=='District Convention' else 'Youth Convention')+' '+str(year)
+        text(title,(90,166,910,254),72,36,1,color='#740b12',glow=False,
+             font_file=str(Path(app.static_folder)/'fonts'/'Kalam-Regular.ttf'))
+        text('THEME',(365,254,635,294),28,20,1,color='#740b12',glow=False)
+        text(event['theme'],(60,294,940,532),96,30,5,theme=True,glow=False)
+        text(event['scripture'],(80,538,920,630),42,22,3,glow=False)
+    draw = ImageDraw.Draw(card)
+    portrait_box = (329,624,671,921) if ready_made else (306,654,694,1037)
+    portrait_size = (portrait_box[2]-portrait_box[0],portrait_box[3]-portrait_box[1])
+    if not ready_made:
+        draw.rounded_rectangle((300,648,700,1043),radius=24,fill='#fffdf8',outline='#c99b2c',width=5)
+    if photo:
+        with Image.open(io.BytesIO(photo)) as source:
+            portrait = ImageOps.fit(ImageOps.exif_transpose(source).convert('RGB'),portrait_size,
+                                    centering=(.5,1) if ready_made else (.5,.4))
+        mask = Image.new('L',portrait.size,0)
+        ImageDraw.Draw(mask).rounded_rectangle((0,0,portrait.width-1,portrait.height-1),radius=34 if ready_made else 18,fill=255)
+        card.paste(portrait,portrait_box[:2],mask)
+    elif ready_made:
+        draw.ellipse((443,675,557,789),fill='#d8c4bb')
+        draw.rounded_rectangle((386,801,614,893),radius=45,fill='#d8c4bb')
+    else:
+        draw.ellipse((420,726,580,886),fill='#b9c3ce')
+        draw.rounded_rectangle((354,899,646,1020),radius=55,fill='#b9c3ce')
+    attendee = attendee or {'name':'SAMPLE ATTENDEE','area':'4','church':'Sample Church','key':'0'*32}
+    if ready_made:
+        text(attendee['name'],(130,940,870,1018),62,25,2,color='white',glow=False)
+        text('AREA '+attendee['area'],(380,1025,620,1067),37,22,1,color='#740b12',glow=False)
+        text(attendee['church'],(125,1069,875,1121),42,20,2,color='white',glow=False)
+    else:
+        text(attendee['name'],(45,1055,955,1140),65,25,2)
+        text('Area '+attendee['area'],(180,1152,820,1197),37,22,1)
+        text(attendee['church'],(80,1204,920,1270),39,22,2)
+    if not review:
+        qr = QRCode(None,QRErrorCorrectLevel.M)
+        qr.addData(CCM_BASE_URL.rsplit('/ccm',1)[0]+'/event-registration/ticket/'+attendee['key'])
+        qr.make()
+        qr_size = 324 if ready_made else 200
+        scale = max(1,qr_size//(qr.moduleCount+8))
+        qr_image = Image.new('RGB',((qr.moduleCount+8)*scale,)*2,'white')
+        qdraw = ImageDraw.Draw(qr_image)
+        for y,row in enumerate(qr.modules):
+            for x,dark in enumerate(row):
+                if dark:
+                    qdraw.rectangle(((x+4)*scale,(y+4)*scale,(x+5)*scale-1,(y+5)*scale-1),fill='black')
+        if ready_made:
+            # Fill the template's QR panel, including its four-module quiet zone.
+            # Nearest-neighbor keeps the enlarged modules pure black and white.
+            qr_image = qr_image.resize((qr_size,qr_size),Image.Resampling.NEAREST)
+        qr_y = 1140+(324-qr_image.height)//2 if ready_made else 1290+(200-qr_image.height)//2
+        card.paste(qr_image,((width-qr_image.width)//2,qr_y))
+    if temporary:
+        # Keep the portrait, name and QR unobstructed. Printable originals never use this banner.
+        draw = ImageDraw.Draw(card)
+        draw.rounded_rectangle((40,760,280,900),radius=12,fill='#fff0c4',outline='#9a5700',width=3)
+        draw.multiline_text((160,830),'TEMPORARY\nID',font=ImageFont.truetype(font_path,34),
+                            anchor='mm',align='center',fill='#773c00')
+    if review:
+        # Baked into the pixels, so hiding webpage elements cannot remove the
+        # watermark or reveal a QR. Attendee previews never generate a QR code.
+        qr_box = (345,1180,655,1415) if ready_made else (390,1300,610,1480)
+        text('PREVIEW ONLY\nNOT VALID\nFOR ENTRY',qr_box,32,22,3,color='#742334',glow=False)
+        watermark = Image.new('RGBA',card.size)
+        watermark_draw = ImageDraw.Draw(watermark)
+        watermark_font = ImageFont.truetype(str(Path(app.static_folder)/'fonts'/'NotoSans-Bold.ttf'),64)
+        for y in range(-200,height+200,240):
+            for x in range(-300,width+300,650):
+                watermark_draw.text((x,y),'PREVIEW ONLY',font=watermark_font,
+                                    fill=(255,255,255,115),stroke_width=2,stroke_fill=(8,24,50,65))
+        card = Image.alpha_composite(card,watermark.rotate(32,resample=Image.Resampling.BICUBIC))
+        banner = ImageDraw.Draw(card)
+        banner.rectangle((0,0,width,54),fill='#10254e')
+        banner.text((width//2,27),'PREVIEW ONLY - NOT VALID FOR ENTRY',
+                    font=ImageFont.truetype(font_path,27),fill='white',anchor='mm')
+        card = card.resize((600,900),Image.Resampling.LANCZOS)
+    buffer = io.BytesIO()
+    card.convert('RGB').save(buffer,'PNG',dpi=(96,96) if review else
+                            (width*25.4/EVENT_PRINT_WIDTH_MM,height*25.4/EVENT_PRINT_HEIGHT_MM),compress_level=3)
+    return buffer.getvalue()
+
+
+
+def event_form_config():
+    event_id = request.form.get('event_id','')
+    old = get_db().execute("SELECT * FROM registration_events WHERE id=? AND deleted_at=''",(event_id,)).fetchone() if event_id else None
+    if event_id and not old:
+        abort(404)
+    config = dict(old) if old else {}
+    upload = request.files.get('background')
+    has_upload = bool(upload and upload.filename)
+    # Cached original forms retain their renderer. The current form explicitly
+    # uses a finished template; its theme/reference fields are event metadata.
+    legacy_form = 'theme' in request.form or 'scripture' in request.form
+    design = request.form.get('id_design',config.get('id_design','classic') if legacy_form else 'ready_made')
+    if design not in ('classic','harvest_2026','ready_made'):
+        raise ValueError('Choose an available ID design.')
+    if design == 'ready_made' and not has_upload and config.get('id_design') == 'harvest_2026':
+        design = 'harvest_2026'
+    kind = request.form.get('kind','')
+    if kind not in EVENT_TYPES:
+        raise ValueError('Choose District Convention or Youth Convention.')
+    try:
+        start = date.fromisoformat(request.form.get('start_date',''))
+        end = date.fromisoformat(request.form.get('end_date',''))
+        if end < start:
+            raise ValueError
+    except ValueError:
+        raise ValueError('Choose valid event dates; the end must be on or after the start.') from None
+    if design == 'harvest_2026':
+        defaults = {'theme':EVENT_HARVEST_THEME,'scripture':EVENT_HARVEST_SCRIPTURE}
+    else:
+        defaults = config if not has_upload else {}
+    theme,scripture = (request.form.get(field,defaults.get(field,'')).strip() for field in ('theme','scripture'))
+    if not theme or not scripture or len(theme)>600 or len(scripture)>500:
+        raise ValueError('Enter a theme (up to 600 characters) and Bible verse/reference (up to 500 characters).')
+    if request.form.get('id_design') == 'harvest_2026' and (kind != 'District Convention' or start.year != 2026 or
+                                    theme != EVENT_HARVEST_THEME or scripture != EVENT_HARVEST_SCRIPTURE):
+        raise ValueError('The Harvest template is for General Convention 2026, “The Urgent Call For The Great Harvest”, Matt. 9:35–38. Upload an updated template to use different event text.')
+    config.update(kind=kind,name=kind+' '+str(start.year),start_date=start.isoformat(),end_date=end.isoformat(),
+                  theme=theme,scripture=scripture,id_design=design)
+    if old and old['name']!=config['name'] and get_db().execute('SELECT 1 FROM event_attendees WHERE event_id=?',(old['id'],)).fetchone():
+        raise ValueError('An event with registrations must keep its original event type and year.')
+    if design == 'harvest_2026':
+        background = (Path(app.static_folder) / EVENT_HARVEST_TEMPLATE).read_bytes()
+    else:
+        background = ccm_photo(upload) if has_upload else None
+        # Different layouts cannot reuse artwork with incompatible field positions.
+        if not background and old and old['id_design'] != design:
+            raise ValueError('Upload a finished ID template picture with blank attendee spaces.')
+    if design == 'classic':
+        # The downloadable template already has all event lettering and frames.
+        # Reject it as an original-layout background, including a saved upload.
+        artwork = background
+        if artwork is None and config.get('background'):
+            saved = event_asset_path(config['background'])
+            if saved.is_file():
+                artwork = saved.read_bytes()
+        if artwork:
+            from PIL import Image, ImageOps
+            with Image.open(io.BytesIO(artwork)) as uploaded, \
+                 Image.open(Path(app.static_folder) / EVENT_HARVEST_TEMPLATE) as bundled:
+                expected = ImageOps.exif_transpose(bundled).convert('RGB')
+                expected.thumbnail(uploaded.size)
+                if expected.size == uploaded.size and expected.tobytes() == uploaded.convert('RGB').tobytes():
+                    raise ValueError('This picture is the ready-made Harvest template. Reload the event editor '
+                                     'and upload it as the ID template picture to align the attendee fields '
+                                     'without duplicating event text.')
+    if not background and not config.get('background'):
+        raise ValueError('Upload the finished ID template picture for this event.')
+    if design == 'ready_made' and background:
+        from PIL import Image
+        with Image.open(io.BytesIO(background)) as artwork:
+            if abs(artwork.width / artwork.height - 2/3) > .025:
+                raise ValueError('Use a portrait template with a 2:3 width-to-height ratio and the same field positions as the Harvest template.')
+    return config,background
+
+
+
+def event_directory():
+    # A missing church name must use New church; never print an address as its name.
+    areas = [r[0] for r in get_db().execute("SELECT DISTINCT TRIM(age) FROM sheet_accounts_cache WHERE TRIM(COALESCE(age,''))<>''")]
+    areas = sorted((area for area in areas if not (area.isdigit() and int(area)==0)),
+                   key=lambda v:(not v.isdigit(),int(v) if v.isdigit() else v.casefold()))
+    overseers = {}
+    for row in get_db().execute("""SELECT name,TRIM(age) area,church_address FROM sheet_accounts_cache
+            WHERE LOWER(TRIM(position))='area overseer' ORDER BY sheet_row"""):
+        overseers.setdefault(row['area'],row)
+    churches = []
+    for area in areas:
+        leader = overseers.get(area)
+        churches.append(dict(key='area-overseer:'+area,area=area,church_id='Area Overseer',role='area_overseer',
+                             address=(leader['church_address'] or '') if leader else '',pastor=(leader['name'] or '') if leader else ''))
+    churches.extend(church for church in ccm_churches() if church['church_id'].strip() and church['area'] in areas)
+    return churches, areas
+
+
+
+def event_registration_name(name, area, church, minister=False):
+    """Use one Ptr. title for declared ministers and matching pastor/overseer Accounts."""
+    def without_title(value):
+        return re.sub(r'^(?:(?:ptr\.|rev\.)\s*|(?:ptr|pastor|rev|reverend)\s+)+','', ' '.join(value.split()),flags=re.I).strip()
+
+    name = ' '.join(name.split())
+    base = without_title(name)
+    if not base:
+        raise ValueError('Enter your full name after the title.')
+    has_title = base != name
+    known_minister = any(without_title(row['name'] or '').casefold()==base.casefold()
+                         and (row['sex'] or '').strip().casefold()==church.casefold()
+        for row in get_db().execute("""SELECT name,sex FROM sheet_accounts_cache WHERE TRIM(age)=?
+            AND LOWER(TRIM(position)) IN ('pastor','area overseer')""",(area,)))
+    result = 'Ptr. '+base if minister or has_title or known_minister else name
+    if len(result)>150:
+        raise ValueError('Your full name, including Ptr., must be at most 150 characters.')
+    return result
+
+
+
+@app.get('/event-registration')
+def event_registration():
+    event_tables()
+    tab = request.args.get('tab','registration')
+    if tab not in ('registration','attendees','admin'):
+        tab = 'registration'
+    developer, admin = is_cache_developer(), event_admin()
+    active = event_current()
+    events = [dict(r) for r in get_db().execute("SELECT * FROM registration_events WHERE deleted_at='' ORDER BY id DESC")] if admin or developer else []
+    chosen = active
+    # Query strings cannot switch the registration desk to a different event.
+    attendees = [dict(r) for r in get_db().execute("SELECT * FROM event_attendees WHERE event_id=? AND complete=1 AND deleted_at='' ORDER BY created_at,key",
+                 (chosen['id'],))] if chosen and (tab=='attendees' or tab=='admin' and admin) else []
+    registered_count = get_db().execute("SELECT COUNT(*) FROM event_attendees WHERE event_id=? AND complete=1 AND deleted_at=''",
+                                      (chosen['id'],)).fetchone()[0] if chosen else 0
+    meal_sessions, meal_totals = [], []
+    churches, areas = event_directory() if tab == 'registration' and active else ([], [])
+    if active and session.get('event_form_event_key')!=active['key']:
+        legacy_same_event = not session.get('event_form_event_key') and session.get('event_form_event_id')==active['id']
+        if not legacy_same_event:
+            session.pop('event_form_key',None)
+            session.pop('event_registration_key',None)
+        session['event_form_event_id'] = active['id']
+        session['event_form_event_key'] = active['key']
+    if request.args.get('new') == '1':
+        session.pop('event_registration_key', None)
+        session.pop('event_form_key', None)
+    if not session.get('event_form_key'):
+        session['event_form_key'] = uuid.uuid4().hex
+    draft = None
+    if session.get('event_registration_key') and active:
+        row = get_db().execute("SELECT * FROM event_attendees WHERE key=? AND event_id=? AND deleted_at=''",
+                              (session['event_registration_key'], active['id'])).fetchone()
+        draft = dict(row) if row else None
+        if not row:
+            session.pop('event_registration_key',None)
+            session['event_form_key'] = uuid.uuid4().hex
+    return render_template('event_registration.html', view='main', tab=tab, active=dict(active) if active else None,
+        event=dict(chosen) if chosen else None, events=events, attendees=attendees, admin=admin, developer=developer,
+        csrf=event_csrf(), churches=churches, areas=areas, draft=draft, form_key=session['event_form_key'],
+        today=utc_now().astimezone(PH_TZ or timezone(timedelta(hours=8))).date().isoformat(), event_types=EVENT_TYPES,
+        meal_sessions=meal_sessions,meal_totals=meal_totals,
+        registered_count=registered_count,
+        completed_count=sum(bool(p['paid'] and p['physical_printed'] and p['released']) for p in attendees),
+        pending_deletions=0,
+        registration_preview=bool(active and tab=='registration' and utc_now()<EVENT_REGISTRATION_OPENS_AT
+                                  and (admin or developer)),
+        opening_at=EVENT_REGISTRATION_OPENS_AT.isoformat())
+
+
+
+@app.get('/event-registration/progress')
+def event_progress():
+    """O(1) version check; roster data is returned only after a change."""
+    admin = request.args.get('admin') == '1'
+    if admin and not event_admin():
+        return jsonify(ok=False,error='Unlock Admin again to resume updates.'),403
+    db = get_db()
+    # One SQLite read snapshot ties the version to the exact returned roster.
+    db.execute('BEGIN')
+    try:
+        event = event_current()
+        event_id = event['id'] if event else None
+        version = db.execute('SELECT version FROM event_roster_versions WHERE event_id=?',(event_id,)).fetchone()
+        cursor = (event['key'] if event else 'none')+':'+str(version[0] if version else 0)
+        changed = request.args.get('cursor') != cursor
+        result = dict(ok=True,changed=changed,cursor=cursor,event_id=event_id)
+        if changed:
+            fields = 'key,number,name,area,church,address,photo,paid,printed,physical_printed,released,revision,created_at' if admin else 'number,name,area,church,created_at'
+            people = [dict(row) for row in db.execute(f'''SELECT {fields} FROM event_attendees
+                WHERE event_id=? AND complete=1 AND deleted_at='' ORDER BY created_at,key''',(event_id,))]
+            result.update(count=len(people))
+            if admin:
+                for person in people:
+                    person.update(status_url=url_for('event_status',key=person['key']),
+                        delete_url=url_for('event_delete_attendee',key=person['key']),
+                        details_url=url_for('event_delegate_details',key=person['key']),
+                        photo_url=url_for('event_image',key=person['key'],side='photo'),
+                        print_url=url_for('event_print',key=person['key']),
+                        release_url=url_for('event_release',key=person['key']))
+                    person.pop('photo')
+                result['pending_deletions'] = 0
+            if request.args.get('list') == '1' or admin:
+                result['attendees'] = people
+        return jsonify(result)
+    finally:
+        db.rollback()
+
+
+
+@app.post('/event-registration/admin/login')
+def event_login():
+    event_guard()
+    event_tables()
+    event_limit('login',10,600)
+    if event_password_matches(request.form.get('password','')):
+        session['event_admin_until'] = time.time()+4*3600
+        session['event_csrf'] = secrets.token_urlsafe(32)
+    else:
+        flash('Incorrect local admin password. Set your password in the laptop launcher on first use.','error')
+    return redirect(url_for('event_registration',tab='admin'))
+
+
+
+@app.post('/event-registration/admin/logout')
+def event_logout():
+    event_guard(admin=True)
+    session.pop('event_admin_until',None)
+    session.pop('event_csrf',None)
+    return redirect(url_for('event_registration',tab='admin'))
+
+
+
+@app.post('/event-registration/admin/event/preview')
+def event_preview():
+    event_guard(developer=True)
+    event_tables()
+    try:
+        config,background = event_form_config()
+        return send_file(io.BytesIO(event_render_id(config,background=background)),mimetype='image/png')
+    except (ValueError,CCMStorageError) as exc:
+        return jsonify(ok=False,error=str(exc)),400
+
+
+
+@app.post('/event-registration/admin/event/save')
+def event_save():
+    event_guard(developer=True)
+    event_tables()
+    try:
+        config,background = event_form_config()
+        event_render_id(config,background=background)
+        if background:
+            config['background'] = event_asset_write(background)
+        now = utc_now_iso()
+        db = get_db()
+        db.execute('BEGIN IMMEDIATE')
+        try:
+            if config.get('id'):
+                changed = db.execute('''UPDATE registration_events SET name=?,kind=?,start_date=?,end_date=?,theme=?,scripture=?,background=?,id_design=?,updated_at=?
+                              WHERE id=? AND deleted_at='' ''',tuple(config[f] for f in ('name','kind','start_date','end_date','theme','scripture','background','id_design'))+(now,config['id']))
+                if not changed.rowcount:
+                    raise ValueError('This event was deleted. Reload the admin page.')
+            else:
+                db.execute('UPDATE registration_events SET active=0 WHERE active=1')
+                db.execute('''INSERT INTO registration_events
+                    (key,name,kind,start_date,end_date,theme,scripture,background,id_design,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)''',
+                    (uuid.uuid4().hex,)+tuple(config[f] for f in ('name','kind','start_date','end_date','theme','scripture','background','id_design'))+(now,now))
+            db.commit()
+        except Exception:
+            db.rollback()
+            raise
+        return jsonify(ok=True,redirect=url_for('event_registration',tab='admin'))
+    except sqlite3.IntegrityError:
+        return jsonify(ok=False,error='An event with that type and year already exists. Edit that event instead.'),400
+    except (ValueError,CCMStorageError) as exc:
+        return jsonify(ok=False,error=str(exc)),400
+
+
+
+@app.get('/event-registration/background/<int:event_id>.png')
+def event_background(event_id):
+    event_tables()
+    row = get_db().execute('SELECT * FROM registration_events WHERE id=?',(event_id,)).fetchone()
+    if not row or row['deleted_at'] or not (row['active'] or event_admin() or is_cache_developer()):
+        abort(404)
+    try:
+        artwork = event_background_path(dict(row))
+    except CCMStorageError:
+        abort(404)
+    return send_file(artwork,mimetype='image/png')
+
+
+
+@app.post('/event-registration/details')
+def event_details():
+    event_guard()
+    event_tables()
+    event_limit('registration',600,3600)
+    active = event_current()
+    if not active or str(active['id'])!=request.form.get('event_id') or active['key']!=request.form.get('event_key'):
+        return jsonify(ok=False,error='The active event changed. Reload the page before registering.'),409
+    key = request.form.get('form_key','')
+    if not re.fullmatch(r'[a-f0-9]{32}',key) or key!=session.get('event_form_key'):
+        abort(400)
+    try:
+        def field(name,limit,optional=False):
+            value = ' '.join(request.form.get(name,'').split())
+            if (not value and not optional) or len(value)>limit:
+                raise ValueError('Enter a valid '+name.replace('_',' ')+'.')
+            return value
+        name,contact = field('name',150),field('contact',60,True)
+        try:
+            birthday = date.fromisoformat(request.form.get('birthday',''))
+            today = utc_now().astimezone(PH_TZ or timezone(timedelta(hours=8))).date()
+            if birthday<date(1900,1,1) or birthday>today:
+                raise ValueError
+        except ValueError:
+            raise ValueError('Enter a valid birthday that is not in the future.') from None
+        churches,areas = event_directory()
+        area = field('area',30)
+        if area not in areas:
+            raise ValueError('Choose an area from the district records.')
+        new = request.form.get('new_church')=='1'
+        area_overseer = False
+        if new:
+            church,address,pastor = field('church',200),field('address',300),field('pastor',150)
+        else:
+            selected = next((c for c in churches if c['key']==request.form.get('church_key') and c['area']==area),None)
+            if not selected:
+                raise ValueError('Choose a church or check New church.')
+            church,address,pastor = selected['church_id'],selected['address'],selected['pastor']
+            area_overseer = selected.get('role') == 'area_overseer'
+        name = event_registration_name(name,area,church,request.form.get('minister')=='1' or area_overseer)
+        # Validate printable text independently of artwork availability. A missing
+        # background must not prevent saving details and reaching camera capture.
+        event_render_id(dict(active),dict(name=name,area=area,church=church,key=key),background=b'')
+        now = utc_now_iso()
+        db = get_db()
+        db.execute('BEGIN IMMEDIATE')
+        try:
+            current_event = db.execute('SELECT id FROM registration_events WHERE active=1').fetchone()
+            if not current_event or current_event['id']!=active['id']:
+                raise ValueError('The active event changed. Reload the registration page.')
+            old = db.execute('SELECT * FROM event_attendees WHERE key=?',(key,)).fetchone()
+            if old and (old['event_id']!=active['id'] or old['deleted_at']):
+                raise ValueError('Reload the registration form for the current event.')
+            if not old:
+                db.execute('''INSERT INTO event_attendees
+                    (key,event_id,name,birthday,contact,area,church,address,pastor,new_church,created_at,updated_at)
+                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?)''',
+                    (key,active['id'],name,birthday.isoformat(),contact,area,church,address,pastor,int(new),now,now))
+            elif not old['complete']:
+                db.execute('''UPDATE event_attendees SET name=?,birthday=?,contact=?,area=?,church=?,address=?,pastor=?,new_church=?,updated_at=?,revision=revision+1
+                              WHERE key=?''',(name,birthday.isoformat(),contact,area,church,address,pastor,int(new),now,key))
+            db.commit()
+        except Exception:
+            db.rollback()
+            raise
+        session['event_registration_key'] = key
+        saved = db.execute('SELECT photo,complete FROM event_attendees WHERE key=?',(key,)).fetchone()
+        return jsonify(ok=True,redirect=url_for('event_review_page' if saved['photo'] and not saved['complete'] else 'event_photo_page',key=key))
+    except (ValueError,CCMStorageError) as exc:
+        return jsonify(ok=False,error=str(exc)),400
+
+
+
+@app.get('/event-registration/photo/<key>')
+def event_photo_page(key):
+    event_tables()
+    attendee = event_attendee(key)
+    event = dict(get_db().execute('SELECT * FROM registration_events WHERE id=?',(attendee['event_id'],)).fetchone())
+    return render_template('event_registration.html',view='complete' if attendee['complete'] else 'photo',
+                           attendee=attendee,event=event,csrf=event_csrf(),tab='registration',admin=event_admin(),developer=False)
+
+
+
+@app.post('/event-registration/photo/<key>')
+def event_photo_save(key):
+    event_guard()
+    event_tables()
+    attendee = event_attendee(key)
+    if attendee['complete']:
+        return jsonify(ok=True,redirect=url_for('event_photo_page',key=key))
+    if request.form.get('camera_capture')!='1':
+        return jsonify(ok=False,error='Take your picture using the registration camera.'),400
+    try:
+        photo = ccm_photo(request.files.get('photo'))
+        filename = event_asset_write(photo)
+        db = get_db()
+        db.execute('BEGIN IMMEDIATE')
+        try:
+            active = db.execute('SELECT * FROM registration_events WHERE active=1').fetchone()
+            if not active or active['id']!=attendee['event_id']:
+                raise ValueError('Registration for this event is no longer active. Your details are still saved locally.')
+            current = db.execute('SELECT complete,deleted_at FROM event_attendees WHERE key=?',(key,)).fetchone()
+            if not current or current['deleted_at']:
+                raise ValueError('This registration was deleted. Open a new registration form.')
+            if not current['complete']:
+                db.execute('UPDATE event_attendees SET photo=?,updated_at=?,revision=revision+1 WHERE key=?',
+                           (filename,utc_now_iso(),key))
+            db.commit()
+        except Exception:
+            db.rollback()
+            raise
+        return jsonify(ok=True,redirect=url_for('event_review_page',key=key))
+    except (ValueError,CCMStorageError) as exc:
+        return jsonify(ok=False,error=str(exc)),400
+
+
+
+@app.get('/event-registration/review/<key>')
+def event_review_page(key):
+    event_tables()
+    attendee = event_attendee(key)
+    if attendee['complete'] or not attendee['photo']:
+        return redirect(url_for('event_photo_page',key=key))
+    event = dict(get_db().execute('SELECT * FROM registration_events WHERE id=?',(attendee['event_id'],)).fetchone())
+    return render_template('event_registration.html',view='review',attendee=attendee,event=event,
+                           csrf=event_csrf(),tab='registration',admin=event_admin(),developer=False)
+
+
+
+@app.post('/event-registration/review/<key>')
+def event_confirm_registration(key):
+    event_guard()
+    event_tables()
+    if key != session.get('event_registration_key'):
+        abort(403)
+    attendee = event_attendee(key)
+    if attendee['complete']:
+        return jsonify(ok=True,redirect=url_for('event_photo_page',key=key))
+    db = get_db()
+    try:
+        db.execute('BEGIN IMMEDIATE')
+        active = event_current()
+        current = db.execute('SELECT * FROM event_attendees WHERE key=?',(key,)).fetchone()
+        if not current or current['deleted_at']:
+            raise ValueError('This registration was deleted. Open a new registration form.')
+        if current['complete']:
+            db.commit()
+            return jsonify(ok=True,redirect=url_for('event_photo_page',key=key))
+        if not active or active['id'] != current['event_id']:
+            raise ValueError('Registration for this event is no longer active. Your details and photo are still saved locally.')
+        if not current['photo']:
+            raise ValueError('Take your ID photo before confirming registration.')
+        if current['revision'] != request.form.get('revision',type=int):
+            raise ValueError('Your details or photo changed. Reload this review before confirming registration.')
+        if not current['complete']:
+            db.execute('UPDATE registration_events SET next_number=next_number+1 WHERE id=?',(active['id'],))
+            db.execute('UPDATE event_attendees SET number=?,complete=1,updated_at=?,revision=revision+1 WHERE key=?',
+                       (active['next_number'],utc_now_iso(),key))
+        db.commit()
+        return jsonify(ok=True,redirect=url_for('event_photo_page',key=key))
+    except ValueError as exc:
+        db.rollback()
+        return jsonify(ok=False,error=str(exc)),400
+    except Exception:
+        db.rollback()
+        raise
+
+
+
+@app.post('/event-registration/cancel/<key>')
+def event_cancel_registration(key):
+    event_guard()
+    event_tables()
+    if key != session.get('event_registration_key'):
+        abort(403)
+    event_attendee(key)
+    if request.form.get('confirm') != 'yes':
+        return jsonify(ok=False,error='Confirm before cancelling this registration.'),400
+    changed = get_db().execute("DELETE FROM event_attendees WHERE key=? AND complete=0 AND deleted_at=''",(key,))
+    get_db().commit()
+    if not changed.rowcount:
+        return jsonify(ok=False,error='This registration is already complete. Ask an administrator if it needs to be deleted.'),409
+    for field in ('event_registration_key','event_form_key','event_form_event_id','event_form_event_key'):
+        session.pop(field,None)
+    return jsonify(ok=True,redirect=url_for('event_registration',new=1))
+
+
+
+@app.get('/event-registration/image/<key>/<side>.png')
+def event_image(key,side):
+    event_tables()
+    attendee = event_attendee(key,admin=side in ('id','shared'))
+    if not attendee['complete'] and (side not in ('photo','review') or not attendee['photo']):
+        abort(404)
+    photo = event_asset_path(attendee['photo']).read_bytes()
+    if side=='photo':
+        body = photo
+    elif side in ('id','shared','review'):
+        event = dict(get_db().execute('SELECT * FROM registration_events WHERE id=?',(attendee['event_id'],)).fetchone())
+        try:
+            if side == 'review':
+                try:
+                    background = event_background_path(event).read_bytes()
+                except CCMStorageError:
+                    background = b''  # A missing template must not block attendee review.
+                body = event_render_id(event,attendee,photo,background=background,review=True)
+            else:
+                body = event_render_id(event,attendee,photo,temporary=side=='shared' and not attendee['physical_printed'])
+        except CCMStorageError as exc:
+            return jsonify(ok=False,error=str(exc)),503
+    else:
+        abort(404)
+    return send_file(io.BytesIO(body),mimetype='image/png',as_attachment=request.args.get('download')=='1',
+                     download_name='Event-'+str(attendee['number'])+'-'+side+'.png')
+
+
+
+@app.post('/event-registration/admin/status/<key>')
+def event_status(key):
+    event_guard(admin=True)
+    event_tables()
+    field = request.form.get('field')
+    if field not in ('paid','released','physical_printed') or request.form.get('value') not in ('0','1'):
+        abort(400)
+    db = get_db()
+    db.execute('BEGIN IMMEDIATE')
+    attendee = event_attendee(key,admin=True)
+    if not attendee['complete']:
+        abort(400)
+    value = int(request.form['value'])
+    if attendee[field] and not value and request.form.get('confirm')!='yes':
+        return jsonify(ok=False,error='Confirm before changing this status back.'),400
+    if field=='released' and value and not (attendee['paid'] and attendee['physical_printed']):
+        return jsonify(ok=False,error='Confirm payment and physical ID printing before releasing this ID.'),400
+    if field=='released' and value and request.form.get('confirm')!='yes':
+        return jsonify(ok=False,error='Confirm that you handed the physical ID to the attendee.'),400
+    if field=='physical_printed' and value and request.form.get('physical_confirmed')!='yes':
+        return jsonify(ok=False,error='Confirm that the physical ID was printed. Downloading alone does not qualify.'),400
+    if field in ('paid','physical_printed') and not value and attendee['released']:
+        return jsonify(ok=False,error='Undo the physical ID release before clearing payment or printing.'),400
+    revision = request.form.get('revision',type=int)
+    extra = ',printed='+str(value) if field=='physical_printed' else ''
+    cursor = db.execute(f"UPDATE event_attendees SET {field}=?{extra},revision=revision+1,updated_at=? WHERE key=? AND revision=? AND deleted_at=''",
+                             (value,utc_now_iso(),key,revision))
+    db.commit()
+    if not cursor.rowcount:
+        return jsonify(ok=False,error='This attendee was updated in another window. Reload before changing their status.'),409
+    return jsonify(ok=True,revision=revision+1,**{field:value})
+
+
+
+@app.post('/event-registration/admin/print/prepare')
+def event_print_prepare():
+    event_guard(admin=True)
+    event_tables()
+    keys = request.form.getlist('keys')
+    event_id = request.form.get('event_id',type=int)
+    if not keys or len(keys)>100 or any(not re.fullmatch(r'[a-f0-9]{32}',key) for key in keys):
+        return jsonify(ok=False,error='Select between 1 and 100 IDs to print.'),400
+    keys = list(dict.fromkeys(keys))
+    placeholders = ','.join('?' for _ in keys)
+    rows = {row['key']:dict(row) for row in get_db().execute(f'''SELECT a.key,a.number,a.name,a.area,a.church,a.revision,a.physical_printed
+        FROM event_attendees a JOIN registration_events e ON e.id=a.event_id
+        WHERE a.event_id=? AND e.deleted_at='' AND a.complete=1 AND a.deleted_at='' AND a.key IN ({placeholders})''',(event_id,*keys))}
+    if len(rows) != len(keys):
+        return jsonify(ok=False,error='Some selected registrations changed or are unavailable. Refresh the attendee list before printing.'),409
+    items = [dict(**rows[key],image_url=url_for('event_image',key=key,side='id'),
+                  status_url=url_for('event_status',key=key)) for key in keys]
+    document = render_template_string('''<!doctype html><html><head><meta charset="utf-8"><title>Event IDs</title>
+        <style>@page{size:{{ width }}mm {{ height }}mm;margin:0}
+        html,body{margin:0;padding:0;width:{{ width }}mm;line-height:0}
+        img{display:block;width:{{ width }}mm;height:{{ height }}mm;object-fit:fill;break-inside:avoid;break-after:page;page-break-after:always;print-color-adjust:exact;-webkit-print-color-adjust:exact}
+        img:last-child{break-after:auto;page-break-after:auto}</style></head><body>
+        {% for item in items %}<img src="{{ item.image_url }}" alt="ID for {{ item.name }}">{% endfor %}</body></html>''',
+        items=items,width=EVENT_PRINT_WIDTH_MM,height=EVENT_PRINT_HEIGHT_MM)
+    return jsonify(ok=True,items=items,html=document,width_mm=EVENT_PRINT_WIDTH_MM,height_mm=EVENT_PRINT_HEIGHT_MM)
+
+
+
+@app.get('/event-registration/print/<key>')
+def event_print(key):
+    if not event_admin():
+        return redirect(url_for('event_registration',tab='admin'))
+    event_tables()
+    attendee = event_attendee(key,admin=True)
+    if not attendee['complete']:
+        abort(404)
+    event = dict(get_db().execute('SELECT * FROM registration_events WHERE id=?',(attendee['event_id'],)).fetchone())
+    return render_template('event_registration.html',view='print',attendee=attendee,event=event,
+                           admin=True,developer=False,csrf=event_csrf(),tab='admin')
+
+
+
+@app.get('/event-registration/release/<key>')
+def event_release(key):
+    if not event_admin():
+        return redirect(url_for('event_registration',tab='admin'))
+    event_tables()
+    attendee = event_attendee(key,admin=True)
+    if not attendee['complete']:
+        abort(404)
+    event = dict(get_db().execute('SELECT * FROM registration_events WHERE id=?',(attendee['event_id'],)).fetchone())
+    return render_template('event_registration.html',view='release',attendee=attendee,event=event,
+                           admin=True,developer=False,csrf=event_csrf(),tab='admin')
+
+
+
+@app.get('/event-registration/thumbnail/<int:event_id>/<int:number>.jpg')
+def event_thumbnail(event_id,number):
+    """Small public photo for the active roster, without exposing ticket keys."""
+    row = get_db().execute("""SELECT a.photo FROM event_attendees a JOIN registration_events e ON e.id=a.event_id
+        WHERE e.id=? AND e.active=1 AND e.deleted_at='' AND a.number=? AND a.complete=1 AND a.deleted_at=''""",
+        (event_id,number)).fetchone()
+    if not row:
+        abort(404)
+    from PIL import Image, ImageDraw, ImageOps, UnidentifiedImageError
+    portrait = None
+    if re.fullmatch(r'[a-f0-9]{64}\.png',row['photo'] or ''):
+        try:
+            with Image.open(event_asset_path(row['photo'])) as source:
+                portrait = ImageOps.fit(ImageOps.exif_transpose(source).convert('RGB'),(80,96))
+        except (OSError,UnidentifiedImageError):
+            pass
+    if portrait is None:
+        portrait = Image.new('RGB',(80,96),'#e8eef8')
+        drawing = ImageDraw.Draw(portrait)
+        drawing.ellipse((25,15,55,45),fill='#8495b0')
+        drawing.rounded_rectangle((12,50,68,88),radius=22,fill='#8495b0')
+    body = io.BytesIO()
+    portrait.save(body,'JPEG',quality=82,optimize=True)
+    return send_file(io.BytesIO(body.getvalue()),mimetype='image/jpeg')
+
+
+
+@app.get('/event-registration/ticket/<key>')
+def event_ticket(key):
+    event_tables()
+    if not re.fullmatch(r'[a-f0-9]{32}',key):
+        abort(404)
+    row = get_db().execute("SELECT name,area,church,event_id FROM event_attendees WHERE key=? AND complete=1 AND deleted_at=''",(key,)).fetchone()
+    if not row:
+        abort(404)
+    event = get_db().execute('SELECT name FROM registration_events WHERE id=?',(row['event_id'],)).fetchone()
+    return render_template('event_registration.html',view='ticket',attendee=dict(row),event=dict(event),
+                           admin=False,developer=False,tab='registration',csrf=event_csrf())
+
+
+
+@app.after_request
+def event_private_responses(response):
+    if (request.endpoint or '').startswith('event_'):
+        response.headers['Cache-Control'] = 'private, no-store'
+        response.headers['X-Content-Type-Options'] = 'nosniff'
+        response.headers['Referrer-Policy'] = 'same-origin'
+    return response
+
+
+# Laptop controls and manual website exchange. These are never called by startup.
+def local_document(row, event_key=None):
+    result = exchange.serialize(get_db(), row, event_key)
+    tracking = get_db().execute('SELECT origin,online_number FROM offline_sync_records WHERE ticket_key=?', (row['key'],)).fetchone()
+    result['origin'] = tracking['origin'] if tracking else 'offline'
+    result['online_number'] = tracking['online_number'] if tracking else None
+    return result
+
+
+def baseline_for(key):
+    row = get_db().execute('SELECT baseline_json FROM offline_sync_records WHERE ticket_key=?', (key,)).fetchone()
+    return json.loads(row['baseline_json']) if row and row['baseline_json'] else None
+
+
+def save_baseline(remote, origin=None):
+    old = get_db().execute('SELECT origin FROM offline_sync_records WHERE ticket_key=?', (remote['key'],)).fetchone()
+    origin = origin or (old['origin'] if old else remote.get('origin', 'online'))
+    get_db().execute('''INSERT INTO offline_sync_records VALUES (?,?,?,?,?,?)
+        ON CONFLICT(ticket_key) DO UPDATE SET baseline_json=excluded.baseline_json,
+        remote_revision=excluded.remote_revision,online_number=excluded.online_number,
+        acknowledged_at=excluded.acknowledged_at''',
+        (remote['key'], exchange.canonical(remote), remote.get('revision'), remote.get('number'), origin, utc_now_iso()))
+
+
+def pending_records(event_id):
+    result = []
+    event = get_db().execute('SELECT key FROM registration_events WHERE id=?', (event_id,)).fetchone()
+    if not event:
+        return result
+    for row in get_db().execute('SELECT * FROM event_attendees WHERE event_id=? AND complete=1 ORDER BY created_at,key', (event_id,)):
+        record = local_document(row, event['key'])
+        base = baseline_for(row['key'])
+        if base is None or exchange.content(record) != exchange.content(base):
+            if not (base is None and record['deleted_at']):
+                result.append(dict(record=record, base=base))
+    return result
+
+
+def remember_conflict(local, remote, fields):
+    get_db().execute('''INSERT INTO offline_conflicts VALUES (?,?,?,?,?,?)
+        ON CONFLICT(ticket_key) DO UPDATE SET local_json=excluded.local_json,
+        remote_json=excluded.remote_json,fields_json=excluded.fields_json,created_at=excluded.created_at''',
+        (local['key'], local['event_key'], exchange.canonical(local), exchange.canonical(remote or {}),
+         exchange.canonical(fields), utc_now_iso()))
+
+
+def write_local(record, event_id):
+    """Preserve local reference numbers; website ordinals are tracked separately."""
+    db = get_db()
+    old = db.execute('SELECT * FROM event_attendees WHERE key=?', (record['key'],)).fetchone()
+    if old:
+        if not old['complete']:
+            raise ValueError('A local unfinished form uses this ticket key. Finish or review it first.')
+        if any(old[field] != record[field] for field in exchange.EDIT_FIELDS):
+            db.execute('''UPDATE event_attendees SET name=?,birthday=?,contact=?,area=?,church=?,address=?,pastor=?,
+                new_church=?,photo=?,paid=?,physical_printed=?,released=?,deleted_at=?,printed=?,
+                updated_at=?,revision=revision+1 WHERE key=?''',
+                tuple(record[field] for field in exchange.EDIT_FIELDS)+(record['physical_printed'], utc_now_iso(), record['key']))
+        return
+    event = db.execute('SELECT next_number FROM registration_events WHERE id=?', (event_id,)).fetchone()
+    db.execute('UPDATE registration_events SET next_number=next_number+1 WHERE id=?', (event_id,))
+    fields = ('key','event_id','number','name','birthday','contact','area','church','address','pastor',
+              'new_church','photo','created_at','updated_at','complete','paid','printed','physical_printed','released','deleted_at')
+    values = dict(record, event_id=event_id, number=event['next_number'], updated_at=utc_now_iso(),
+                  complete=1, printed=record['physical_printed'])
+    db.execute('INSERT INTO event_attendees('+','.join(fields)+') VALUES ('+','.join('?' for _ in fields)+')', tuple(values[field] for field in fields))
+
+
+def website_request(method, suffix, **kwargs):
+    settings = load_settings()
+    base = kwargs.pop('website_url', settings.get('website_url', '')).rstrip('/')
+    parsed = urlsplit(base)
+    if parsed.scheme != 'https' or not parsed.hostname or parsed.username or parsed.password or parsed.path not in ('', '/') or parsed.query or parsed.fragment:
+        raise ValueError('Use the website HTTPS origin, for example https://iowod4tool.coresite.pro.')
+    headers = kwargs.pop('headers', {})
+    if suffix != '/enroll':
+        if not settings.get('website_token'):
+            raise ValueError('Connect this laptop to the website first.')
+        headers.update(Authorization='Bearer '+settings['website_token'], **{'X-IOWO-Laptop-ID':settings['laptop_id']})
+    response = requests.request(method, base+exchange.PREFIX+suffix, headers=headers,
+                                timeout=(10, 60), allow_redirects=False, **kwargs)
+    if response.status_code in (301,302,303,307,308):
+        raise ValueError('Website redirected the API request. Check the deployed HTTPS address.')
+    return response
+
+
+def response_json(response):
+    try:
+        result = response.json()
+    except ValueError:
+        raise ValueError('Website did not return registration API JSON. Deploy the included website integration first.') from None
+    if not response.ok or not result.get('ok'):
+        error = ValueError(result.get('error') or 'Website did not confirm this operation.')
+        error.result = result
+        raise error
+    return result
+
+
+def download_image(filename):
+    if not exchange.ASSET.fullmatch(filename or ''):
+        raise ValueError('Website returned an invalid source-image identifier.')
+    path = event_asset_path(filename)
+    if path.is_file() and hashlib.sha256(path.read_bytes()).hexdigest()+'.png' == filename:
+        return
+    response = website_request('GET', '/assets/'+filename)
+    if not response.ok:
+        response_json(response)
+    body = response.content
+    if len(body)>12*1024*1024 or hashlib.sha256(body).hexdigest()+'.png' != filename:
+        raise ValueError('Downloaded photo/artwork checksum did not match. Records were not imported.')
+    from PIL import Image
+    with Image.open(io.BytesIO(body)) as picture:
+        if picture.format != 'PNG' or picture.width*picture.height>80_000_000:
+            raise ValueError('Website returned an invalid PNG.')
+        picture.verify()
+    event_asset_write(body)
+
+
+def import_event(event, directory, *, authoritative=False):
+    if not exchange.UUID.fullmatch(str(event.get('key', ''))):
+        raise ValueError('Invalid event key.')
+    db = get_db()
+    old = db.execute('SELECT * FROM registration_events WHERE key=?', (event['key'],)).fetchone()
+    fields = ('name','kind','start_date','end_date','theme','scripture','background','id_design','updated_at')
+    if old:
+        if old['deleted_at'] and not authoritative:
+            raise ValueError('This event was closed locally. Review it before importing.')
+        db.execute('UPDATE registration_events SET '+','.join(field+'=?' for field in fields)+' WHERE id=?', tuple(event[field] for field in fields)+(old['id'],))
+        event_id = old['id']
+    else:
+        same_name = db.execute('SELECT id,key FROM registration_events WHERE name=?', (event['name'],)).fetchone()
+        if same_name:
+            if not authoritative:
+                raise ValueError('A local event has this name but a different identity. Existing registrations have been preserved separately.')
+            # Never infer shared identity from a name. Retain the old collection,
+            # including all tickets/photos/timestamps, under an archive label.
+            archived=event['name']+' (saved offline '+same_name['key']+')'
+            db.execute('UPDATE registration_events SET name=? WHERE id=?',(archived,same_name['id']))
+        if not db.execute('SELECT 1 FROM registration_events WHERE active=1').fetchone():
+            active = 1
+        else:
+            active = 0
+        all_fields = ('key',)+fields+('created_at','active')
+        values = dict(event, active=active)
+        cursor = db.execute('INSERT INTO registration_events('+','.join(all_fields)+') VALUES ('+','.join('?' for _ in all_fields)+')', tuple(values[field] for field in all_fields))
+        event_id = cursor.lastrowid
+    if directory:
+        churches = directory.get('churches', [])
+        if not isinstance(churches, list) or len(churches)>10000:
+            raise ValueError('Invalid district directory.')
+        db.execute('DELETE FROM sheet_accounts_cache')
+        for i, church in enumerate(churches, 1):
+            db.execute('INSERT INTO sheet_accounts_cache VALUES (?,?,?,?,?,?)',
+                       (i, church.get('pastor',''), church.get('area',''), church.get('church_id',''),
+                        church.get('address',''), 'Area Overseer' if church.get('role')=='area_overseer' else 'Pastor'))
+    return event_id
+
+
+def website_active_event():
+    result=response_json(website_request('GET','/events'))
+    events=result.get('events')
+    if not isinstance(events,list):raise ValueError('The website returned an invalid event list.')
+    active=[event for event in events if event.get('active') and not event.get('deleted_at')]
+    if len(active)!=1:
+        raise ValueError('The website must have exactly one active registration event. Ask its administrator to activate the event there, then retry.')
+    if not exchange.UUID.fullmatch(str(active[0].get('key',''))):raise ValueError('The website returned an invalid active event identity.')
+    return active[0]
+
+
+def authorize_website(address,password):
+    settings=load_settings()
+    address=address.strip().rstrip('/')
+    parsed=urlsplit(address)
+    if parsed.scheme!='https' or not parsed.hostname or parsed.path or parsed.query or parsed.fragment or parsed.username:
+        raise ValueError('Enter the website HTTPS origin without a path.')
+    result=response_json(website_request('POST','/enroll',json=dict(laptop_id=settings['laptop_id'],
+        label='IOWO registration laptop',admin_password=password),website_url=address))
+    token=result.get('access_token','')
+    if not isinstance(token,str) or not re.fullmatch(r'[a-f0-9]{64}',token):
+        raise ValueError('The website did not return valid laptop authorization.')
+    settings.update(website_url=address,website_token=token)
+    save_settings(settings)
+    audit('website_authorized');get_db().commit()
+
+
+def setup_website_event(address=None,password=None):
+    """One explicitly requested first-setup action: authorize, fetch, verify, merge."""
+    if address is not None:authorize_website(address,password)
+    previous=event_current()
+    event=website_active_event()
+    prepared=prepare_website_download(event['key'])
+    counts=apply_website_download(prepared['batch'],initial_setup=True)
+    preserved=get_db().execute("SELECT COUNT(*) FROM event_attendees WHERE event_id=? AND complete=1 AND deleted_at=''",(previous['id'],)).fetchone()[0] if previous and previous['key']!=event['key'] else 0
+    message='Website active event downloaded: '+event['name']
+    if preserved:message+='; '+str(preserved)+' earlier offline registrations were preserved separately, without changing their event identity.'
+    return dict(ok=True,event=event['name'],message=message,preserved_previous=preserved,**counts)
+
+
+@app.errorhandler(ValueError)
+def offline_value_error(exc):
+    get_db().rollback()
+    return jsonify(ok=False, error=str(exc)), 400
+
+
+@app.errorhandler(requests.RequestException)
+def offline_network_error(exc):
+    get_db().rollback()
+    return jsonify(ok=False, error='The website could not be reached securely. Your local data is unchanged; retry manually.'), 503
+
+
+@app.get('/offline/sync')
+def sync_page():
+    require_laptop()
+    if not event_admin():
+        return redirect(url_for('event_registration', tab='admin'))
+    active=event_current()
+    events = [dict(active)] if active else []
+    for event in events:
+        event['pending'] = len(pending_records(event['id']))
+    settings = load_settings()
+    conflicts = []
+    for row in get_db().execute('SELECT * FROM offline_conflicts ORDER BY created_at'):
+        item = dict(row)
+        item['local'] = json.loads(item['local_json'])
+        item['remote'] = json.loads(item['remote_json'])
+        item['fields'] = json.loads(item['fields_json'])
+        conflicts.append(item)
+    activity = [dict(row) for row in get_db().execute('SELECT * FROM offline_activity ORDER BY id DESC LIMIT 40')]
+    return render_template('sync.html', csrf=event_csrf(), events=events, conflicts=conflicts,
+                           website_url=settings['website_url'], connected=bool(settings.get('website_token')),
+                           remote_events=[], activity=activity,active=dict(active) if active else None)
+
+
+@app.post('/offline/sync/connect')
+def sync_connect():
+    require_laptop()
+    event_guard(admin=True)
+    return jsonify(setup_website_event(request.form.get('website_url',''),request.form.get('website_password','')))
+
+
+@app.post('/offline/sync/events')
+def sync_events():
+    require_laptop()
+    event_guard(admin=True)
+    event=website_active_event()
+    audit('website_events_requested')
+    get_db().commit()
+    return jsonify(ok=True, events=[event])
+
+
+@app.post('/offline/sync/link-event')
+def sync_link_event():
+    require_laptop()
+    event_guard(admin=True)
+    if request.form.get('confirm')!='LINK':
+        raise ValueError('Confirm that these are the same convention before linking.')
+    local = get_db().execute("SELECT * FROM registration_events WHERE id=? AND deleted_at=''", (request.form.get('event_id',type=int),)).fetchone()
+    remote = next((event for event in load_settings().get('remote_events',[]) if event['key']==request.form.get('event_key')), None)
+    if not local or not remote:
+        raise ValueError('Find website events first, then select the local and website event.')
+    if local['key']==remote['key']:
+        return jsonify(ok=True,message='These events are already linked.')
+    if local['kind']!=remote['kind'] or local['start_date'][:4]!=remote['start_date'][:4]:
+        raise ValueError('Only the same event type and year can be linked.')
+    db=get_db()
+    db.execute('BEGIN IMMEDIATE')
+    try:
+        if db.execute('SELECT 1 FROM registration_events WHERE key=?',(remote['key'],)).fetchone():
+            raise ValueError('The website event already exists locally. Review the two local event collections before combining them.')
+        if db.execute('SELECT 1 FROM event_attendees WHERE event_id=? AND complete=0',(local['id'],)).fetchone():
+            raise ValueError('Finish or cancel unfinished registration forms before linking this event.')
+        if db.execute('''SELECT 1 FROM offline_sync_records s JOIN event_attendees a ON a.key=s.ticket_key
+            WHERE a.event_id=? AND s.baseline_json IS NOT NULL LIMIT 1''',(local['id'],)).fetchone():
+            raise ValueError('This collection already has synchronized registrations. Its event identity cannot be reassigned.')
+        db.execute('UPDATE registration_events SET key=?,updated_at=? WHERE id=?', (remote['key'],utc_now_iso(),local['id']))
+        db.execute('DELETE FROM offline_sync_batches WHERE event_key=?',(local['key'],))
+        audit('local_event_linked',detail=local['key']+' -> '+remote['key'])
+        db.commit()
+        return jsonify(ok=True,message='Event linked locally. Ticket IDs, photos, creation times and local attendee numbers are unchanged. Download or upload remains manual.')
+    except Exception:
+        db.rollback()
+        raise
+
+
+@app.post('/offline/sync/download/prepare')
+def sync_download_prepare():
+    require_laptop()
+    event_guard(admin=True)
+    event_key = website_active_event()['key']
+    prepared=prepare_website_download(event_key)
+    session['download_batch']=prepared['batch']
+    return jsonify(prepared)
+
+
+def prepare_website_download(event_key):
+    if not exchange.UUID.fullmatch(event_key):
+        raise ValueError('Select a website event.')
+    if not _transfer_lock.acquire(blocking=False):
+        return jsonify(ok=False,error='Another manual transfer is in progress.'),409
+    try:
+        result = response_json(website_request('GET', '/events/'+event_key+'/snapshot'))
+        if result.get('protocol')!=1 or result.get('event',{}).get('key')!=event_key or not isinstance(result.get('records'),list):
+            raise ValueError('Website snapshot does not match this event/protocol.')
+        expected = result.pop('snapshot_hash', '')
+        if exchange.digest(result)!=expected:
+            raise ValueError('Website snapshot checksum did not match.')
+        if len(result['records'])>100000:
+            raise ValueError('Snapshot is too large.')
+        for record in result['records']:
+            # Preserve historical website marks without inventing physical-print
+            # confirmation for records created before that field existed.
+            exchange.validate_record(record, event_key, strict_status=False)
+        filenames = {record['photo'] for record in result['records'] if not record.get('deleted_at')}
+        filenames.add(result['event']['background'])
+        for filename in sorted(filenames):
+            download_image(filename)
+        current = get_db().execute('SELECT updated_at FROM registration_events WHERE key=?',(event_key,)).fetchone()
+        result['local_event_updated_at'] = current['updated_at'] if current else None
+        batch = uuid.uuid4().hex
+        get_db().execute('INSERT INTO offline_sync_batches VALUES (?,?,?,?,?)', (batch,'download',event_key,exchange.canonical(result),utc_now_iso()))
+        get_db().commit()
+        return dict(ok=True,batch=batch,count=len(result['records']),event=result['event']['name'],
+                    tombstones=len(result.get('tombstones',[])),message='Active website event and images verified. Confirm to merge registrations and apply its design/directory.')
+    finally:
+        _transfer_lock.release()
+
+
+@app.post('/offline/sync/download/apply')
+def sync_download_apply():
+    require_laptop()
+    event_guard(admin=True)
+    batch = request.form.get('batch')
+    if request.form.get('confirm')!='yes' or batch!=session.get('download_batch'):
+        abort(400)
+    counts=apply_website_download(batch)
+    session.pop('download_batch',None)
+    return jsonify(ok=True,**counts)
+
+
+def apply_website_download(batch, *, initial_setup=False):
+    saved = get_db().execute("SELECT * FROM offline_sync_batches WHERE key=? AND kind='download'", (batch,)).fetchone()
+    if not saved:
+        raise ValueError('Prepare the download again.')
+    payload = json.loads(saved['payload_json'])
+    if not payload['event'].get('active') or payload['event'].get('deleted_at'):
+        raise ValueError('This snapshot is not the website active event. Prepare a new download.')
+    if initial_setup:create_backup()
+    counts = dict(downloaded=0,updated=0,unchanged=0,conflicting=0)
+    db = get_db()
+    db.execute('BEGIN IMMEDIATE')
+    try:
+        existing = db.execute('SELECT updated_at FROM registration_events WHERE key=?',(saved['event_key'],)).fetchone()
+        if (existing['updated_at'] if existing else None)!=payload['local_event_updated_at']:
+            raise ValueError('The local event changed after preview. Prepare the download again.')
+        event_id = import_event(payload['event'], payload.get('directory'),authoritative=True)
+        db.execute('UPDATE registration_events SET active=0 WHERE active=1')
+        db.execute("UPDATE registration_events SET active=1,deleted_at='' WHERE id=?",(event_id,))
+        db.execute('DELETE FROM offline_sync_batches WHERE event_key<>?',(saved['event_key'],))
+        for remote in payload['records']:
+            row = db.execute('SELECT * FROM event_attendees WHERE key=?',(remote['key'],)).fetchone()
+            if row:
+                local = local_document(row, saved['event_key'])
+                if row['event_id']!=event_id or not row['complete']:
+                    remember_conflict(local,remote,['event_or_draft_conflict'])
+                    counts['conflicting']+=1
+                    continue
+                merged, fields = exchange.merge_record(baseline_for(row['key']),local,remote)
+                if fields:
+                    remember_conflict(local,remote,fields)
+                    counts['conflicting']+=1
+                    continue
+                changed = exchange.content(local)!=exchange.content(merged)
+                write_local(merged,event_id)
+                counts['updated' if changed else 'unchanged']+=1
+            elif remote.get('deleted_at'):
+                continue
+            else:
+                write_local(remote,event_id)
+                counts['downloaded']+=1
+            save_baseline(remote)
+            db.execute('DELETE FROM offline_conflicts WHERE ticket_key=?',(remote['key'],))
+        for remote in payload.get('tombstones',[]):
+            row = db.execute("SELECT * FROM event_attendees WHERE key=? AND deleted_at=''",(remote['ticket_key'],)).fetchone()
+            if row:
+                remember_conflict(local_document(row),remote,['remote_deleted'])
+                counts['conflicting']+=1
+        audit('manual_download',detail=exchange.canonical(counts))
+        db.execute('DELETE FROM offline_sync_batches WHERE key=?',(batch,))
+        db.commit()
+        settings=load_settings()
+        settings['website_event_key']=saved['event_key']
+        settings['website_event_downloaded_at']=utc_now_iso()
+        settings.setdefault('desktop_setup',{})['event']=dict(status='done',event_key=saved['event_key'],at=utc_now_iso())
+        settings['desktop_setup']['sync']=dict(status='done',at=utc_now_iso())
+        save_settings(settings)
+        return counts
+    except Exception:
+        db.rollback()
+        raise
+
+
+@app.post('/offline/sync/upload/prepare')
+def sync_upload_prepare():
+    require_laptop()
+    event_guard(admin=True)
+    event = event_current()
+    if request.form.get('event_id',type=int) not in (None,event['id'] if event else None):
+        raise ValueError('Uploads use only the downloaded active website event.')
+    if not event:
+        abort(404)
+    pending = pending_records(event['id'])
+    records = []
+    for item in pending:
+        if get_db().execute('SELECT 1 FROM offline_conflicts WHERE ticket_key=?',(item['record']['key'],)).fetchone():
+            continue
+        identity = exchange.digest(item)
+        old = get_db().execute('SELECT * FROM offline_upload_operations WHERE ticket_key=? AND payload_hash=?', (item['record']['key'],identity)).fetchone()
+        if old:
+            body = json.loads(old['payload_json'])
+        else:
+            body = dict(item,operation_id=uuid.uuid4().hex)
+            get_db().execute('INSERT INTO offline_upload_operations VALUES (?,?,?,?)',
+                             (item['record']['key'],identity,body['operation_id'],exchange.canonical(body)))
+        records.append(body)
+    batch = uuid.uuid4().hex
+    get_db().execute('INSERT INTO offline_sync_batches VALUES (?,?,?,?,?)',(batch,'upload',event['key'],exchange.canonical(records),utc_now_iso()))
+    get_db().commit()
+    session['upload_batch'] = batch
+    return jsonify(ok=True,batch=batch,count=len(records),blocked=len(pending)-len(records),
+                   records=[dict(name=item['record']['name'],created_at=item['record']['created_at'],
+                                 action='Delete' if item['record']['deleted_at'] else 'Update' if item['base'] else 'Add',
+                                 paid=bool(item['record']['paid'])) for item in records])
+
+
+@app.post('/offline/sync/upload/run')
+def sync_upload_run():
+    require_laptop()
+    event_guard(admin=True)
+    batch = request.form.get('batch')
+    if request.form.get('confirm')!='yes' or batch!=session.get('upload_batch'):
+        abort(400)
+    saved = get_db().execute("SELECT * FROM offline_sync_batches WHERE key=? AND kind='upload'",(batch,)).fetchone()
+    if not saved:
+        raise ValueError('Prepare the upload again.')
+    if not _transfer_lock.acquire(blocking=False):
+        return jsonify(ok=False,error='Another manual transfer is in progress.'),409
+    counts = dict(acknowledged=0,failed=0,conflicting=0,errors=[])
+    try:
+        for body in json.loads(saved['payload_json']):
+            record = body['record']
+            try:
+                # A staged preview is immutable; changed registrations require a fresh preview.
+                current = get_db().execute('SELECT * FROM event_attendees WHERE key=?',(record['key'],)).fetchone()
+                if not current or exchange.content(local_document(current))!=exchange.content(record):
+                    raise ValueError('Changed after preview; prepare a new upload.')
+                filename = record['photo']
+                photo = event_asset_path(filename).read_bytes()
+                if hashlib.sha256(photo).hexdigest()+'.png'!=filename:
+                    raise ValueError('Local photo checksum failed.')
+                response_json(website_request('POST','/assets/'+filename,data=photo,headers={'Content-Type':'image/png'}))
+                response = website_request('POST','/events/'+saved['event_key']+'/records',json=body)
+                result = response_json(response)
+                remote = result['record']
+                if remote['key']!=record['key'] or remote['event_key']!=record['event_key'] or remote['created_at']!=record['created_at'] or result.get('operation_id')!=body['operation_id']:
+                    raise ValueError('Website acknowledgement identity does not match.')
+                db = get_db()
+                db.execute('BEGIN IMMEDIATE')
+                current = db.execute('SELECT * FROM event_attendees WHERE key=?',(record['key'],)).fetchone()
+                if current:
+                    local = local_document(current)
+                    merged,fields = exchange.merge_record(record,local,remote)
+                    if fields:
+                        remember_conflict(local,remote,fields)
+                        counts['conflicting']+=1
+                    else:
+                        write_local(merged,current['event_id'])
+                    save_baseline(remote,origin=record.get('origin','offline'))
+                audit('upload_acknowledged',record['key'])
+                db.commit()
+                counts['acknowledged']+=1
+            except (ValueError,requests.RequestException,OSError) as exc:
+                get_db().rollback()
+                result = getattr(exc,'result',{})
+                if result.get('code')=='CONFLICT':
+                    row=get_db().execute('SELECT * FROM event_attendees WHERE key=?',(record['key'],)).fetchone()
+                    if row:
+                        remember_conflict(local_document(row),result.get('remote'),result.get('fields',[]))
+                        get_db().commit()
+                    counts['conflicting']+=1
+                else:
+                    counts['failed']+=1
+                counts['errors'].append(record['name']+': '+(str(exc) if isinstance(exc,ValueError) else 'Connection/image operation failed; retry manually.'))
+        audit('manual_upload',detail=exchange.canonical({k:v for k,v in counts.items() if k!='errors'}))
+        get_db().execute('DELETE FROM offline_sync_batches WHERE key=?',(batch,))
+        get_db().commit()
+        session.pop('upload_batch',None)
+        return jsonify(ok=True,**counts)
+    finally:
+        _transfer_lock.release()
+
+
+@app.post('/offline/conflicts/<key>')
+def resolve_conflict(key):
+    require_laptop()
+    event_guard(admin=True)
+    conflict = get_db().execute('SELECT * FROM offline_conflicts WHERE ticket_key=?',(key,)).fetchone()
+    row = get_db().execute('SELECT * FROM event_attendees WHERE key=?',(key,)).fetchone()
+    if not conflict or not row:
+        abort(404)
+    local = local_document(row)
+    previous = json.loads(conflict['local_json'])
+    remote = json.loads(conflict['remote_json'])
+    if exchange.content(local)!=exchange.content(previous):
+        return jsonify(ok=False,error='Local registration changed. Download again before resolving.'),409
+    if request.form.get('confirm')!='yes':
+        abort(400)
+    choice = request.form.get('choice')
+    fields = json.loads(conflict['fields_json'])
+    if choice not in ('website','laptop'):
+        raise ValueError('Choose the website or laptop version.')
+    if 'remote_deleted' in fields:
+        if choice!='website':
+            raise ValueError('A website-deleted ticket cannot be silently recreated. Keep this conflict for review or accept deletion.')
+        remote = dict(local,deleted_at=remote.get('deleted_at') or utc_now_iso())
+    if not remote or not remote.get('key'):
+        raise ValueError('No complete website version is available. Download again for review.')
+    db = get_db()
+    db.execute('BEGIN IMMEDIATE')
+    try:
+        if choice=='website':
+            write_local(remote,row['event_id'])
+        elif any(local.get(field)!=remote.get(field) for field in exchange.IDENTITY_FIELDS):
+            raise ValueError('Ticket identity and creation time cannot be overwritten. Use the website version or review the source data.')
+        save_baseline(remote,origin=local.get('origin','offline'))
+        db.execute('DELETE FROM offline_conflicts WHERE ticket_key=?',(key,))
+        audit('conflict_resolved_'+choice,key)
+        db.commit()
+        return jsonify(ok=True,message='Resolution saved locally. Upload is still manual.' )
+    except Exception:
+        db.rollback()
+        raise
+
+
+@app.get('/event-registration/admin/delegate/<key>')
+def event_delegate_details(key):
+    if not event_admin():
+        abort(403)
+    person=event_attendee(key,admin=True)
+    fields=('number','name','birthday','contact','area','church','address','pastor','created_at','paid','printed','physical_printed','released')
+    return jsonify(ok=True,delegate={field:person[field] for field in fields},meals=[],audit=[])
+
+
+@app.post('/event-registration/admin/delete/<key>')
+def event_delete_attendee(key):
+    event_guard(admin=True)
+    if request.form.get('confirm')!='yes':
+        abort(400)
+    person=event_attendee(key,admin=True)
+    changed=get_db().execute("UPDATE event_attendees SET deleted_at=?,updated_at=?,revision=revision+1 WHERE key=? AND revision=? AND deleted_at=''",
+                             (utc_now_iso(),utc_now_iso(),key,request.form.get('revision',type=int)))
+    get_db().commit()
+    if not changed.rowcount:
+        return jsonify(ok=False,error='Registration changed. Refresh before deleting.'),409
+    return jsonify(ok=True,pending_deletions=0)
+
+
+@app.post('/event-registration/admin/event/<int:event_id>/delete')
+def event_delete_event(event_id):
+    event_guard(admin=True)
+    if request.form.get('confirm')!='yes' or not event_password_matches(request.form.get('password','')):
+        abort(403)
+    if get_db().execute('SELECT 1 FROM event_attendees WHERE event_id=?',(event_id,)).fetchone():
+        raise ValueError('Keep events that contain registrations. Select another event instead; registrations must remain available for synchronization.')
+    changed=get_db().execute('DELETE FROM registration_events WHERE id=? AND updated_at=?',(event_id,request.form.get('updated_at')))
+    get_db().commit()
+    if not changed.rowcount:
+        return jsonify(ok=False,error='Event changed. Reload before deleting.'),409
+    return jsonify(ok=True,redirect=url_for('event_registration',tab='admin'))
+
+
+@app.post('/offline/events/<int:event_id>/activate')
+def activate_local_event(event_id):
+    event_guard(admin=True)
+    event=get_db().execute("SELECT * FROM registration_events WHERE id=? AND deleted_at=''",(event_id,)).fetchone()
+    if not event:
+        abort(404)
+    get_db().execute('UPDATE registration_events SET active=0 WHERE active=1')
+    get_db().execute('UPDATE registration_events SET active=1,updated_at=? WHERE id=?',(utc_now_iso(),event_id))
+    get_db().commit()
+    return jsonify(ok=True)
+
+
+def create_backup():
+    root=Path(data_path())
+    folder=Path(load_settings().get('backup_directory') or root/'backups')
+    if load_settings().get('backup_directory') and not folder.is_dir():
+        raise ValueError('The selected backup folder is unavailable. Reconnect the drive or choose another folder in Guided setup.')
+    folder.mkdir(exist_ok=True)
+    name='offline-registration-'+datetime.now(PH_TZ).strftime('%Y%m%d-%H%M%S')+'-'+uuid.uuid4().hex[:6]+'.zip'
+    destination=folder/name
+    with tempfile.TemporaryDirectory(prefix='iowo-backup-') as directory:
+        snapshot=Path(directory)/'registration.db'
+        with closing(sqlite3.connect(snapshot)) as target:
+            get_db().backup(target)
+        with closing(sqlite3.connect(snapshot)) as saved:
+            names={row[0] for row in saved.execute("SELECT photo FROM event_attendees WHERE photo<>'' UNION SELECT background FROM registration_events WHERE background<>''")}
+        with zipfile.ZipFile(destination,'w',zipfile.ZIP_DEFLATED) as archive:
+            archive.write(snapshot,'registration.db')
+            hashes={}
+            for filename in sorted(names):
+                path=event_asset_path(filename)
+                if not path.is_file():
+                    raise ValueError('Cannot complete backup: a referenced source image is missing.')
+                hashes[filename]=hashlib.sha256(path.read_bytes()).hexdigest()
+                archive.write(path,'event_assets/'+filename)
+            archive.writestr('manifest.json',exchange.canonical(dict(format=1,created_at=utc_now_iso(),images=hashes)))
+    return destination
+
+
+@app.post('/offline/backup')
+def local_backup():
+    require_laptop()
+    event_guard(admin=True)
+    path=create_backup()
+    audit('local_backup',detail=path.name)
+    get_db().commit()
+    return send_file(path,as_attachment=True,download_name=path.name,mimetype='application/zip')
+
+
+def validate_backup(path):
+    with zipfile.ZipFile(path) as archive:
+        members=archive.infolist()
+        if sum(item.file_size for item in members)>4*1024**3 or len(members)>100000:
+            raise ValueError('Backup exceeds the supported recovery size.')
+        allowed={'registration.db','manifest.json'}
+        for item in members:
+            if item.filename not in allowed and not (item.filename.startswith('event_assets/') and exchange.ASSET.fullmatch(item.filename.removeprefix('event_assets/'))):
+                raise ValueError('Backup contains an unexpected path.')
+        if len({item.filename for item in members})!=len(members):
+            raise ValueError('Backup contains duplicate paths.')
+        manifest=json.loads(archive.read('manifest.json'))
+        if manifest.get('format')!=1:
+            raise ValueError('Unsupported backup version.')
+        for filename,expected in manifest['images'].items():
+            if not exchange.ASSET.fullmatch(filename) or hashlib.sha256(archive.read('event_assets/'+filename)).hexdigest()!=expected or filename[:-4]!=expected:
+                raise ValueError('Backup image checksum failed.')
+        with tempfile.TemporaryDirectory(prefix='iowo-check-') as directory:
+            db_path=Path(directory)/'registration.db'
+            db_path.write_bytes(archive.read('registration.db'))
+            with closing(sqlite3.connect(db_path.as_uri()+'?mode=ro',uri=True)) as saved:
+                if saved.execute('PRAGMA quick_check').fetchone()[0]!='ok':
+                    raise ValueError('Backup database integrity check failed.')
+                if not {'registration_events','event_attendees','offline_sync_records'} <= {row[0] for row in saved.execute("SELECT name FROM sqlite_master WHERE type='table'")}:
+                    raise ValueError('This is not an offline registration backup.')
+                referenced = {row[0] for row in saved.execute("SELECT photo FROM event_attendees WHERE photo<>'' UNION SELECT background FROM registration_events WHERE background<>''")}
+                if not referenced <= set(manifest['images']):
+                    raise ValueError('Backup is missing a referenced source image.')
+    return manifest
+
+
+@app.post('/offline/restore')
+def stage_restore():
+    require_laptop()
+    event_guard(admin=True)
+    if request.form.get('confirm')!='RESTORE':
+        raise ValueError('Enter RESTORE to stage recovery.')
+    upload=request.files.get('backup')
+    if not upload:
+        raise ValueError('Choose an offline registration backup ZIP.')
+    # Large backups are selected in the launcher instead of passing the photo request limit.
+    pending=Path(data_path('restore-pending.zip'))
+    candidate=pending.with_suffix('.'+uuid.uuid4().hex+'.tmp')
+    try:
+        upload.save(candidate)
+        validate_backup(candidate)
+        create_backup()
+        os.replace(candidate,pending)
+    finally:
+        candidate.unlink(missing_ok=True)
+    return jsonify(ok=True,message='Recovery staged. Close and reopen the laptop application to apply it safely.')
+
+
+@app.get('/offline/activity.csv')
+def activity_export():
+    require_laptop()
+    if not event_admin():
+        abort(403)
+    import csv
+    output=io.StringIO()
+    writer=csv.writer(output)
+    writer.writerow(['Occurred at','Action','Ticket key','Station','Detail'])
+    for row in get_db().execute('SELECT occurred_at,action,ticket_key,station,detail FROM offline_activity ORDER BY id'):
+        writer.writerow(["'"+str(value) if str(value).startswith(('=','+','-','@')) else value for value in row])
+    return send_file(io.BytesIO(output.getvalue().encode('utf-8-sig')),mimetype='text/csv',as_attachment=True,download_name='registration-activity.csv')
+
+
+_original_details=app.view_functions['event_details']
+
+
+@wraps(_original_details)
+def checked_registration_details():
+    event_guard()
+    active=event_current()
+    if active and request.form.get('duplicate_confirm')!='yes':
+        bare=lambda value: re.sub(r'^(?:(?:ptr\.|rev\.)\s*|(?:pastor|ptr|rev|reverend)\s+)+','', ' '.join(value.split()),flags=re.I).casefold()
+        for row in get_db().execute("SELECT key,name FROM event_attendees WHERE event_id=? AND birthday=? AND complete=1 AND deleted_at=''",(active['id'],request.form.get('birthday',''))):
+            if row['key']!=request.form.get('form_key') and bare(row['name'])==bare(request.form.get('name','')):
+                return jsonify(ok=False,code='POSSIBLE_DUPLICATE',error='A registration with this name and birthday already exists. Check the attendee list. If this is a different person, confirm the duplicate review below.'),409
+    return _original_details()
+
+
+app.view_functions['event_details']=checked_registration_details
+

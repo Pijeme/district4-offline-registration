@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="desktop-csrf" content="{{ csrf }}">
+  <title>IOWO District 4 · Offline Registration</title>
+  <link rel="stylesheet" href="/_desktop/assets/desktop.css">
+  <script src="/_desktop/assets/desktop.js" defer></script>
+</head>
+<body>
+  <section id="splash" aria-label="Preparing registration software">
+    <img src="/_desktop/assets/splash.png" alt="IOWO District 4 Offline Event Registration System">
+    <div class="live-loading"><div><strong id="loadingText">Preparing local storage…</strong><b id="loadingPercent">0%</b></div><div class="loading-track"><div id="loadingFill"></div></div></div>
+    <p id="splashError" role="alert" hidden></p><button id="startupRetry" hidden>Retry preparation</button>
+  </section>
+  <section id="login" class="gate" hidden>
+    <div class="gate-card">
+      <img src="/_desktop/assets/img/logo.png" alt="District 4" class="logo">
+      <p class="eyebrow">IOWO DISTRICT 4 · OFFLINE REGISTRATION</p>
+      <h1 id="loginTitle">Unlock your registration desk</h1>
+      <p id="loginHelp">Enter your software password to open Admin.</p>
+      <form id="loginForm">
+        <label for="loginPassword">Software password</label>
+        <div class="password-field"><input id="loginPassword" name="password" type="password" autocomplete="current-password" required><button type="button" data-show="loginPassword" aria-pressed="false">Show</button></div>
+        <div id="firstConfirm" hidden><label for="loginConfirm">Confirm six-letter password</label><div class="password-field"><input id="loginConfirm" type="password" autocomplete="new-password"><button type="button" data-show="loginConfirm" aria-pressed="false">Show</button></div></div>
+        <p id="loginError" class="error" role="alert"></p>
+        <button type="submit" class="primary" id="unlockButton">Unlock software</button>
+      </form>
+      <small>Your registrations stay on this laptop. Online synchronization is manual.</small>
+    </div>
+  </section>
+  <div id="workspace" hidden>
+    <aside>
+      <div class="brand"><img src="/_desktop/assets/img/logo.png" alt=""><strong>DISTRICT 4</strong><small>OFFLINE REGISTRATION</small></div>
+      <nav aria-label="Software pages">
+        <button data-page="admin">Admin workspace</button>
+        <button data-page="phones">Connect phones</button>
+        <button data-page="setup">Guided setup</button>
+        <button data-page="sync">Sync &amp; backups</button>
+        <button data-page="diagnostics">Diagnostics</button>
+        <button data-page="password">Change password</button>
+      </nav>
+      <div class="sidebar-bottom"><p>Printer optional<br>Online sync is manual</p><button id="lockSoftware">Lock software</button></div>
+    </aside>
+    <main>
+      <header><div><p class="eyebrow">LAPTOP WORKSPACE</p><h1 id="pageTitle">Guided setup</h1></div><div class="header-status"><button id="connectedDevicesButton" type="button" aria-haspopup="dialog" aria-controls="connectedDevicesDialog"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><rect x="6" y="2" width="12" height="20" rx="3"/><path d="M10 5h4M11 19h2"/></svg><span id="connectedDevicesCount" aria-live="polite">Checking devices…</span></button><span id="connectionStatus">Local preparation</span></div></header>
+      <dialog id="connectedDevicesDialog" aria-labelledby="connectedDevicesTitle"><div class="device-dialog-heading"><div><p class="eyebrow">LAPTOP HOTSPOT</p><h2 id="connectedDevicesTitle">Connected phones &amp; devices</h2></div><form method="dialog"><button type="submit" aria-label="Close connected devices">&times;</button></form></div><p id="connectedDevicesMessage"></p><ul id="connectedDevicesList"></ul><p id="connectedDevicesEmpty">Checking connected devices…</p><p class="device-dialog-note">Names are supplied by Windows. A phone that does not share its name is listed as an unnamed device. This list refreshes automatically.</p></dialog>
+      <p id="notice" role="status" hidden></p>
+      <section id="setupPage" class="page" hidden>
+        <div class="setup-layout"><ol id="stepList" aria-label="Setup progress"></ol><article class="setup-card">
+          <span id="stepNecessity" class="badge"></span><p id="stepPosition" class="eyebrow"></p><h2 id="stepTitle"></h2><p id="stepDescription"></p>
+          <div id="stepDetail"></div><div id="stepActions" class="actions"></div>
+          <p id="stepStatus" role="status"></p><div class="step-controls"><button id="stepBack">Back</button><button id="stepSkip">Skip for now</button><button id="stepContinue" class="primary">Continue</button></div>
+        </article></div>
+      </section>
+      <section id="phonesPage" class="page" hidden>
+        <p>On each phone, scan these codes in order. Phones use their browser; the laptop workspace stays inside this software.</p>
+        <p id="phoneUnavailable" class="error" hidden>Phone hosting is not ready. Activate the hotspot in Guided setup, then retry.</p>
+        <div class="actions"><button data-action="hotspot">Retry phone hosting</button></div>
+        <div class="qr-grid" id="phoneCodes">
+          <article><h2>1 · Join laptop Wi-Fi</h2><img data-qr="wifi" alt="Wi-Fi connection QR"><p id="wifiName"></p></article>
+          <article><h2>2 · Prepare phone</h2><img data-qr="trust" alt="Phone certificate setup QR"><p>Trust this laptop certificate once.</p></article>
+          <article><h2>3 · Open registration</h2><img data-qr="registration" alt="Registration address QR"><p>Register a Delegate or Admin</p></article>
+        </div>
+        <details><summary>Certificate and camera preparation</summary><p>iPhone/iPad: install the downloaded profile in Settings, then enable full trust under General → About → Certificate Trust Settings. Android: install the downloaded laptop certificate as a CA certificate in security settings. Then open the registration QR and allow camera access.</p><p>Verify this certificate fingerprint with the laptop before installing:</p><code id="fingerprint"></code></details>
+      </section>
+      <section id="diagnosticsPage" class="page" hidden><div id="diagnosticList"></div><div class="actions"><button data-action="retry">Recheck preparation</button><button data-action="restore" data-confirm="Restore a backup on the next opening? Current data will be backed up before restoring. Close registration on phones before restarting.">Restore backup…</button></div><p id="dataFolder"></p></section>
+      <section id="passwordPage" class="page" hidden><article class="setup-card narrow"><h2>Change software password</h2><p>Use exactly six letters, A–Z or a–z. Uppercase and lowercase are different. This password also unlocks Admin on connected phones.</p><form id="passwordForm"><label for="newPassword">New six-letter password</label><div class="password-field"><input id="newPassword" type="password" pattern="[A-Za-z]{6}" minlength="6" maxlength="6" autocomplete="new-password" required><button type="button" data-show="newPassword" aria-pressed="false">Show</button></div><label for="newConfirm">Confirm password</label><div class="password-field"><input id="newConfirm" type="password" pattern="[A-Za-z]{6}" minlength="6" maxlength="6" autocomplete="new-password" required><button type="button" data-show="newConfirm" aria-pressed="false">Show</button></div><button type="submit" class="primary">Save password</button></form></article></section>
+      <section id="websitePage" class="page" hidden><article class="setup-card narrow"><span class="badge">Required once before offline registration</span><h2>Download the website event</h2><p>Sign in with the website’s event-admin password. The software automatically downloads the active event, ID design, directory and existing registrations. There is no event chooser.</p><form id="websiteForm"><label for="websiteAddress">Website address</label><input id="websiteAddress" type="url" required><label for="websitePassword">Website event-admin password</label><div class="password-field"><input id="websitePassword" type="password" autocomplete="off" required><button type="button" data-show="websitePassword" aria-pressed="false">Show</button></div><button id="websiteConnect" class="primary" type="submit">Sign in & download active event</button></form><p id="websiteProgress" role="status"></p><p class="fine-print">Internet is needed for this first preparation. Afterward, the downloaded event works offline. Later uploads and downloads remain manual. The website password is not saved.</p></article></section>
+      <iframe id="adminFrame" title="Registration Admin workspace" hidden></iframe>
+    </main>
+  </div>
+</body>
+</html>

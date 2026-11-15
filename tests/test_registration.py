@@ -1,0 +1,707 @@
+"""Offline, website API and recovery checks; no production data or cloud calls."""
+import hashlib
+import io
+import json
+import os
+import re
+import socket
+import time
+import sqlite3
+import sys
+import tempfile
+import unittest
+import uuid
+import zipfile
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, nullcontext
+from pathlib import Path
+from unittest.mock import patch
+
+from flask import Flask, g
+from PIL import Image
+import requests
+
+BOOT = tempfile.TemporaryDirectory(prefix='iowo-tests-bootstrap-')
+os.environ['IOWO_DATA_DIR'] = BOOT.name
+os.environ['IOWO_SEED_DISABLED'] = '1'
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import app as core
+import launcher
+import registration_sync as exchange
+
+EVENT='a'*32
+PHOTO=None
+buffer=io.BytesIO()
+Image.new('RGB',(400,400),'#c9aa88').save(buffer,'PNG')
+PHOTO=buffer.getvalue()
+
+
+class RegistrationFixture(unittest.TestCase):
+    def setUp(self):
+        self.directory=tempfile.TemporaryDirectory(prefix='iowo-test-')
+        self.addCleanup(self.directory.cleanup)
+        self.root=Path(self.directory.name)
+        core.app.config.update(DATA_DIR=str(self.root),DATABASE=str(self.root/'registration.db'),
+                               TESTING=True,SECRET_KEY='test-session-only',SESSION_COOKIE_SECURE=False)
+        core.set_admin_password('Abcdef')
+        settings=core.load_settings();settings['website_event_key']=EVENT;core.save_settings(settings)
+        with core.app.app_context():
+            core.initialize_storage()
+            self.photo=core.event_asset_write(PHOTO)
+            self.background=core.event_asset_write((core.APP_ROOT/'static/event/harvest-convention-2026-template.png').read_bytes())
+            db=core.get_db()
+            db.execute('''INSERT INTO registration_events
+                (key,name,kind,start_date,end_date,theme,scripture,background,id_design,created_at,updated_at)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?)''',
+                (EVENT,'District Convention 2026','District Convention','2026-12-20','2026-12-23',
+                 core.EVENT_HARVEST_THEME,core.EVENT_HARVEST_SCRIPTURE,self.background,'ready_made',core.utc_now_iso(),core.utc_now_iso()))
+            db.execute("INSERT INTO sheet_accounts_cache VALUES (1,'Pastor Test','1','Test Church','Test Address','Pastor')")
+            db.commit()
+            self.event_id=core.event_current()['id']
+            self.church=next(item['key'] for item in core.event_directory()[0] if item['church_id']=='Test Church')
+        self.client=core.app.test_client()
+
+    def csrf(self,client=None,admin=False):
+        client=client or self.client
+        with client.session_transaction() as state:
+            state['event_csrf']='csrf-test'
+            if admin:
+                state['event_admin_until']=core.time.time()+3600
+        return {'X-CSRF-Token':'csrf-test'}
+
+    def create_person(self,key=None,**changes):
+        key=key or uuid.uuid4().hex
+        with core.app.app_context():
+            db=core.get_db()
+            number=db.execute('SELECT next_number FROM registration_events WHERE id=?',(self.event_id,)).fetchone()[0]
+            person=dict(key=key,event_id=self.event_id,number=number,name='Test Delegate',birthday='1990-01-01',
+                        contact='',area='1',church='Test Church',address='Test Address',pastor='Pastor Test',
+                        new_church=0,created_at=core.utc_now_iso(),updated_at=core.utc_now_iso(),photo=self.photo,
+                        complete=1,paid=0,printed=0,physical_printed=0,released=0)
+            person.update(changes)
+            db.execute('UPDATE registration_events SET next_number=next_number+1 WHERE id=?',(self.event_id,))
+            db.execute('INSERT INTO event_attendees('+','.join(person)+') VALUES ('+','.join('?' for _ in person)+')',tuple(person.values()))
+            db.commit()
+            return core.local_document(db.execute('SELECT * FROM event_attendees WHERE key=?',(key,)).fetchone())
+
+    def db_person(self,key):
+        with core.app.app_context():
+            return dict(core.get_db().execute('SELECT * FROM event_attendees WHERE key=?',(key,)).fetchone())
+
+    def registration(self,name='New Delegate',client=None):
+        client=client or self.client
+        self.assertEqual(client.get('/event-registration').status_code,200)
+        with client.session_transaction() as state:
+            token=state['event_csrf'];key=state['event_form_key']
+        response=client.post('/event-registration/details',data=dict(csrf_token=token,event_id=self.event_id,
+            event_key=EVENT,form_key=key,name=name,birthday='1990-01-01',contact='',area='1',church_key=self.church))
+        self.assertEqual(response.status_code,200,response.data)
+        return key,token
+
+class RegistrationTests(RegistrationFixture):
+    def test_fresh_install_waits_for_website_instead_of_creating_a_seed_event(self):
+        with tempfile.TemporaryDirectory() as directory,patch.dict(core.app.config,DATA_DIR=directory,DATABASE=str(Path(directory)/'fresh.db')):
+            with core.app.app_context():
+                core.initialize_storage()
+                self.assertIsNone(core.event_current())
+
+    def test_no_internet_calls_on_startup_pages_or_registration(self):
+        with patch('requests.request',side_effect=AssertionError('Unexpected online synchronization')):
+            with core.app.app_context():core.initialize_storage()
+            self.assertEqual(self.client.get('/').status_code,200)
+            self.assertEqual(self.client.get('/event-registration?tab=admin').status_code,200)
+            key,token=self.registration()
+            photo=self.client.post('/event-registration/photo/'+key,data={'csrf_token':token,'camera_capture':'1','photo':(io.BytesIO(PHOTO),'capture.png')})
+            self.assertEqual(photo.status_code,200,photo.data)
+            person=self.db_person(key)
+            confirmed=self.client.post('/event-registration/review/'+key,data=dict(csrf_token=token,revision=person['revision']))
+            self.assertEqual(confirmed.status_code,200,confirmed.data)
+
+    def test_draft_review_and_confirmation_are_owned_numbered_and_idempotent(self):
+        key,token=self.registration()
+        self.assertIsNone(self.db_person(key)['number'])
+        self.assertFalse(self.db_person(key)['complete'])
+        other=core.app.test_client()
+        self.assertEqual(other.get('/event-registration/photo/'+key).status_code,403)
+        response=self.client.post('/event-registration/photo/'+key,data={'csrf_token':token,'camera_capture':'1','photo':(io.BytesIO(PHOTO),'camera.png')})
+        self.assertEqual(response.status_code,200,response.data)
+        review=self.client.get('/event-registration/image/'+key+'/review.png')
+        self.assertEqual(review.status_code,200)
+        with Image.open(io.BytesIO(review.data)) as image:self.assertEqual(image.size,(600,900))
+        self.assertEqual(self.client.get('/event-registration/image/'+key+'/id.png').status_code,403)
+        self.assertEqual(self.client.get('/event-registration/ticket/'+key).status_code,404)
+        before=self.db_person(key)
+        self.assertEqual(self.client.post('/event-registration/review/'+key,data=dict(csrf_token=token,revision=before['revision']-1)).status_code,400)
+        for _ in range(2):
+            response=self.client.post('/event-registration/review/'+key,data=dict(csrf_token=token,revision=before['revision']))
+            self.assertEqual(response.status_code,200,response.data)
+        person=self.db_person(key)
+        self.assertEqual(person['number'],1)
+        self.assertEqual(person['created_at'],before['created_at'])
+        self.assertEqual(self.client.get('/event-registration/ticket/'+key).status_code,200)
+
+    def test_simultaneous_confirmation_has_unique_numbers(self):
+        people=[self.create_person(name='Concurrent '+str(index),complete=0,number=None) for index in range(10)]
+        def confirm(person):
+            client=core.app.test_client()
+            headers=self.csrf(client)
+            with client.session_transaction() as state:state['event_registration_key']=person['key']
+            return client.post('/event-registration/review/'+person['key'],headers=headers,data={'revision':1}).status_code
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            statuses=list(pool.map(confirm,people))
+        self.assertEqual(statuses,[200]*10)
+        with core.app.app_context():
+            numbers=[row[0] for row in core.get_db().execute('SELECT number FROM event_attendees WHERE complete=1')]
+        self.assertEqual(len(set(numbers)),10)
+
+    def test_payment_physical_print_and_release_keep_existing_rules(self):
+        person=self.create_person()
+        headers=self.csrf(admin=True)
+        url='/event-registration/admin/status/'+person['key']
+        self.assertEqual(self.client.post(url,headers=headers,data=dict(field='released',value='1',revision=1,confirm='yes')).status_code,400)
+        self.assertEqual(self.client.get('/event-registration/image/'+person['key']+'/id.png?download=1').status_code,200)
+        self.assertEqual(self.db_person(person['key'])['physical_printed'],0)
+        response=self.client.post(url,headers=headers,data=dict(field='paid',value='1',revision=1))
+        self.assertEqual(response.status_code,200,response.data)
+        self.assertEqual(self.client.post(url,headers=headers,data=dict(field='physical_printed',value='1',revision=2)).status_code,400)
+        self.assertEqual(self.client.post(url,headers=headers,data=dict(field='physical_printed',value='1',revision=2,physical_confirmed='yes')).status_code,200)
+        self.assertEqual(self.client.post(url,headers=headers,data=dict(field='released',value='1',revision=3,confirm='yes')).status_code,200)
+        self.assertEqual(self.client.post(url,headers=headers,data=dict(field='paid',value='0',revision=4,confirm='yes')).status_code,400)
+        self.assertEqual(self.client.post(url,headers=headers,data=dict(field='released',value='0',revision=1,confirm='yes')).status_code,409)
+
+    def test_admin_pages_print_document_and_mobile_controls_render(self):
+        person=self.create_person()
+        headers=self.csrf(admin=True)
+        for path in ['/event-registration?tab=admin','/event-registration/print/'+person['key'],
+                     '/event-registration/release/'+person['key'],'/offline/sync']:
+            response=self.client.get(path)
+            self.assertEqual(response.status_code,200,(path,response.data[:300]))
+        response=self.client.post('/event-registration/admin/print/prepare',headers=headers,data=dict(event_id=self.event_id,keys=[person['key']]))
+        self.assertEqual(response.status_code,200,response.data)
+        self.assertIn('100mm 148mm',response.json['html'])
+        self.assertEqual(self.db_person(person['key'])['physical_printed'],0)
+
+    def test_csrf_local_only_controls_and_public_data_boundaries(self):
+        person=self.create_person(contact='private-phone')
+        self.assertEqual(self.client.post('/offline/sync/events').status_code,403)
+        headers=self.csrf(admin=True)
+        self.assertEqual(self.client.post('/offline/sync/events',headers=headers,environ_base={'REMOTE_ADDR':'192.168.137.9'}).status_code,403)
+        self.assertEqual(self.client.post('/event-registration/admin/status/'+person['key'],headers={**headers,'Origin':'https://evil.example'},data={}).status_code,403)
+        progress=self.client.get('/event-registration/progress?list=1')
+        body=json.dumps(progress.json)
+        self.assertNotIn('private-phone',body)
+        self.assertNotIn(person['key'],body)
+        self.assertEqual(core.app.test_client().get('/event-registration/image/'+person['key']+'/photo.png').status_code,403)
+        thumbnail=self.client.get('/event-registration/thumbnail/'+str(self.event_id)+'/1.jpg')
+        with Image.open(io.BytesIO(thumbnail.data)) as image:self.assertEqual(image.size,(80,96))
+
+    def test_duplicate_review_and_cancel_never_consume_numbers(self):
+        self.create_person(name='Existing Delegate')
+        self.client.get('/event-registration')
+        with self.client.session_transaction() as state:token,key=state['event_csrf'],state['event_form_key']
+        data=dict(csrf_token=token,event_id=self.event_id,event_key=EVENT,form_key=key,name='Existing Delegate',birthday='1990-01-01',area='1',church_key=self.church)
+        rejected=self.client.post('/event-registration/details',data=data)
+        self.assertEqual(rejected.status_code,409)
+        self.assertEqual(rejected.json['code'],'POSSIBLE_DUPLICATE')
+        self.assertEqual(self.client.post('/event-registration/details',data={**data,'duplicate_confirm':'yes'}).status_code,200)
+        cancelled=self.client.post('/event-registration/cancel/'+key,data=dict(csrf_token=token,confirm='yes'))
+        self.assertEqual(cancelled.status_code,200)
+        with core.app.app_context():self.assertEqual(core.event_current()['next_number'],2)
+
+    def test_backup_contains_database_and_photos_and_rejects_tampering(self):
+        person=self.create_person()
+        with core.app.app_context():
+            backup=core.create_backup()
+            manifest=core.validate_backup(backup)
+            self.assertIn(self.photo,manifest['images'])
+        with zipfile.ZipFile(backup) as archive:
+            self.assertNotIn('settings.json',archive.namelist())
+            database=archive.read('registration.db')
+        candidate=self.root/'tampered.zip'
+        with zipfile.ZipFile(candidate,'w') as archive:
+            archive.writestr('registration.db',database)
+            archive.writestr('manifest.json',json.dumps(manifest))
+            archive.writestr('event_assets/'+self.photo,b'wrong')
+            archive.writestr('../outside.txt','no')
+        with self.assertRaises(ValueError):core.validate_backup(candidate)
+
+    def test_restore_preserves_source_images_and_sync_identity(self):
+        person=self.create_person(paid=1)
+        with core.app.app_context():backup=core.create_backup()
+        pending=self.root/'restore-pending.zip'
+        pending.write_bytes(backup.read_bytes())
+        with core.app.app_context():
+            core.get_db().execute("UPDATE event_attendees SET name='Changed after backup'")
+            core.get_db().commit()
+        self.assertTrue(launcher.apply_pending_restore(core))
+        self.assertEqual(self.db_person(person['key'])['name'],'Test Delegate')
+        self.assertTrue((self.root/'event_assets'/self.photo).is_file())
+        self.assertFalse(pending.exists())
+
+
+class WebsiteExchangeTests(RegistrationFixture):
+    def setUp(self):
+        super().setUp()
+        self.cloud=Flask('website-test')
+        self.cloud.config.update(TESTING=True)
+        self.cloud_root=self.root/'cloud'
+        self.cloud_root.mkdir()
+        (self.cloud_root/'assets').mkdir()
+        with core.app.app_context(),closing(sqlite3.connect(self.cloud_root/'website.db')) as target:
+            core.get_db().backup(target)
+        for filename in [self.photo,self.background]:
+            (self.cloud_root/'assets'/filename).write_bytes((self.root/'event_assets'/filename).read_bytes())
+        def cloud_db():
+            if '_cloud' not in g:
+                g._cloud=sqlite3.connect(self.cloud_root/'website.db',timeout=10)
+                g._cloud.row_factory=sqlite3.Row
+            return g._cloud
+        self.cloud_db=cloud_db
+        @self.cloud.teardown_appcontext
+        def close_cloud(error):
+            db=g.pop('_cloud',None)
+            if db:db.close()
+        def asset_path(filename):
+            if not exchange.ASSET.fullmatch(filename):raise ValueError('Invalid asset')
+            return self.cloud_root/'assets'/filename
+        def asset_write(body):
+            name=hashlib.sha256(body).hexdigest()+'.png'
+            asset_path(name).write_bytes(body)
+            return name
+        def queue_deletion(person):
+            db=cloud_db()
+            db.execute('INSERT INTO event_deletion_queue VALUES (?,?,?,?)',(person['key'],person['event_id'],json.dumps(person),''))
+            db.execute('DELETE FROM event_attendees WHERE key=?',(person['key'],))
+        exchange.register_registration_sync(self.cloud,get_db=cloud_db,ensure_events=lambda:None,
+            asset_path=asset_path,asset_write=asset_write,check_password=lambda value:value=='website-password',
+            rate_limit=lambda *args:None,directory=lambda:([dict(key='church',area='1',church_id='Test Church',address='Test Address',pastor='Pastor Test')],['1']),
+            queue_deletion=queue_deletion,record_lock=lambda key:nullcontext())
+        self.website=self.cloud.test_client()
+        laptop=core.load_settings()['laptop_id']
+        enrolled=self.website.post(exchange.PREFIX+'/enroll',json=dict(laptop_id=laptop,label='Test laptop',admin_password='website-password'))
+        self.assertEqual(enrolled.status_code,200,enrolled.data)
+        self.auth={'X-IOWO-Laptop-ID':laptop,'Authorization':'Bearer '+enrolled.json['access_token']}
+        settings=core.load_settings()
+        settings.update(website_url='https://website.test',website_token=enrolled.json['access_token'])
+        core.save_settings(settings)
+        self.calls=[]
+        def transport(method,url,**kwargs):
+            self.calls.append((method,url))
+            path=url.removeprefix('https://website.test')
+            headers=kwargs.get('headers',{})
+            response=self.website.open(path,method=method,headers=headers,json=kwargs.get('json'),data=kwargs.get('data'))
+            result=requests.Response()
+            result.status_code=response.status_code
+            result._content=response.data
+            result.headers.update(response.headers)
+            return result
+        self.transport=transport
+
+    def website_document(self,key):
+        with self.cloud.app_context():
+            row=self.cloud_db().execute('SELECT * FROM event_attendees WHERE key=?',(key,)).fetchone()
+            return exchange.serialize(self.cloud_db(),row) if row else None
+
+    def upload_body(self,record,base=None,operation=None):
+        return dict(record=record,base=base,operation_id=operation or uuid.uuid4().hex)
+
+    def test_api_authentication_upload_receipts_and_repeated_requests(self):
+        person=self.create_person(paid=1)
+        path=exchange.PREFIX+'/events/'+EVENT+'/records'
+        body=self.upload_body(person)
+        self.assertEqual(self.website.post(path,json=body).status_code,401)
+        first=self.website.post(path,headers=self.auth,json=body)
+        self.assertEqual(first.status_code,200,first.data)
+        second=self.website.post(path,headers=self.auth,json=body)
+        self.assertEqual(second.json,first.json)
+        self.assertEqual(first.json['record']['key'],person['key'])
+        self.assertEqual(first.json['record']['created_at'],person['created_at'])
+        changed=dict(body,record=dict(person,name='Changed without new operation'))
+        self.assertEqual(self.website.post(path,headers=self.auth,json=changed).status_code,409)
+        with self.cloud.app_context():self.assertEqual(self.cloud_db().execute('SELECT COUNT(*) FROM event_attendees').fetchone()[0],1)
+
+    def test_manual_upload_preview_acknowledgement_and_download_are_idempotent(self):
+        person=self.create_person(paid=1)
+        headers=self.csrf(admin=True)
+        with patch('app.requests.request',side_effect=self.transport):
+            preview=self.client.post('/offline/sync/upload/prepare',headers=headers,data=dict(event_id=self.event_id))
+            self.assertEqual(preview.status_code,200,preview.data)
+            self.assertEqual(self.calls,[])
+            run=self.client.post('/offline/sync/upload/run',headers=headers,data=dict(batch=preview.json['batch'],confirm='yes'))
+            self.assertEqual(run.status_code,200,run.data)
+            self.assertEqual(run.json['acknowledged'],1,run.json)
+            self.assertEqual(self.website_document(person['key'])['created_at'],person['created_at'])
+            with core.app.app_context():self.assertEqual(core.pending_records(self.event_id),[])
+            prepared=self.client.post('/offline/sync/download/prepare',headers=headers,data=dict(event_key=EVENT))
+            self.assertEqual(prepared.status_code,200,prepared.data)
+            applied=self.client.post('/offline/sync/download/apply',headers=headers,data=dict(batch=prepared.json['batch'],confirm='yes'))
+            self.assertEqual(applied.status_code,200,applied.data)
+            self.assertEqual(applied.json['unchanged'],1)
+        self.assertEqual(self.db_person(person['key'])['key'],person['key'])
+
+    def test_lost_upload_acknowledgement_retries_without_duplicate_registration(self):
+        person=self.create_person()
+        headers=self.csrf(admin=True)
+        lost=[True]
+        def interrupted(method,url,**kwargs):
+            result=self.transport(method,url,**kwargs)
+            if url.endswith('/records') and lost[0]:
+                lost[0]=False
+                raise requests.Timeout('Simulated acknowledgement loss')
+            return result
+        with patch('app.requests.request',side_effect=interrupted):
+            for attempt in range(2):
+                preview=self.client.post('/offline/sync/upload/prepare',headers=headers,data=dict(event_id=self.event_id))
+                result=self.client.post('/offline/sync/upload/run',headers=headers,data=dict(batch=preview.json['batch'],confirm='yes'))
+                self.assertEqual(result.status_code,200,result.data)
+                self.assertEqual(result.json['failed'],1 if attempt==0 else 0,result.json)
+        with self.cloud.app_context():self.assertEqual(self.cloud_db().execute('SELECT COUNT(*) FROM event_attendees').fetchone()[0],1)
+        with core.app.app_context():self.assertEqual(core.pending_records(self.event_id),[])
+
+    def test_independent_edits_merge_but_same_field_conflicts_are_not_overwritten(self):
+        person=self.create_person()
+        path=exchange.PREFIX+'/events/'+EVENT+'/records'
+        base=self.website.post(path,headers=self.auth,json=self.upload_body(person)).json['record']
+        with self.cloud.app_context():
+            self.cloud_db().execute("UPDATE event_attendees SET contact='website contact',revision=revision+1 WHERE key=?",(person['key'],))
+            self.cloud_db().commit()
+        updated=self.website.post(path,headers=self.auth,json=self.upload_body(dict(person,paid=1),base))
+        self.assertEqual(updated.status_code,200,updated.data)
+        self.assertEqual(updated.json['record']['contact'],'website contact')
+        self.assertEqual(updated.json['record']['paid'],1)
+        conflict=self.website.post(path,headers=self.auth,json=self.upload_body(dict(person,contact='different laptop contact'),base))
+        self.assertEqual(conflict.status_code,409,conflict.data)
+        self.assertIn('contact',conflict.json['fields'])
+        self.assertEqual(self.website_document(person['key'])['contact'],'website contact')
+
+    def test_deleted_ticket_tombstone_prevents_resurrection(self):
+        person=self.create_person()
+        path=exchange.PREFIX+'/events/'+EVENT+'/records'
+        base=self.website.post(path,headers=self.auth,json=self.upload_body(person)).json['record']
+        deleted=self.website.post(path,headers=self.auth,json=self.upload_body(dict(person,deleted_at=core.utc_now_iso()),base))
+        self.assertEqual(deleted.status_code,200,deleted.data)
+        self.assertIsNone(self.website_document(person['key']))
+        resurrected=self.website.post(path,headers=self.auth,json=self.upload_body(person))
+        self.assertEqual(resurrected.status_code,409,resurrected.data)
+        self.assertIn('remote_deleted',resurrected.json['fields'])
+
+    def test_source_image_checksum_and_revocation(self):
+        path=exchange.PREFIX+'/assets/'+self.photo
+        self.assertEqual(self.website.post(path,headers=self.auth,data=b'wrong').status_code,400)
+        self.assertEqual(self.website.post(path,headers=self.auth,data=PHOTO).status_code,200)
+        revoked=self.website.post(exchange.PREFIX+'/revoke',json=dict(laptop_id=self.auth['X-IOWO-Laptop-ID'],admin_password='website-password'))
+        self.assertEqual(revoked.status_code,200)
+        self.assertEqual(self.website.get(exchange.PREFIX+'/events',headers=self.auth).status_code,401)
+
+    def test_download_preserves_legacy_release_without_inventing_physical_print(self):
+        person=self.create_person(paid=1)
+        headers=self.csrf(admin=True)
+        with patch('app.requests.request',side_effect=self.transport):
+            preview=self.client.post('/offline/sync/upload/prepare',headers=headers,data=dict(event_id=self.event_id))
+            uploaded=self.client.post('/offline/sync/upload/run',headers=headers,data=dict(batch=preview.json['batch'],confirm='yes'))
+            self.assertEqual(uploaded.json['acknowledged'],1)
+            with self.cloud.app_context():
+                self.cloud_db().execute('UPDATE event_attendees SET printed=1,released=1,physical_printed=0,revision=revision+1 WHERE key=?',(person['key'],))
+                self.cloud_db().commit()
+            preview=self.client.post('/offline/sync/download/prepare',headers=headers,data=dict(event_key=EVENT))
+            self.assertEqual(preview.status_code,200,preview.data)
+            applied=self.client.post('/offline/sync/download/apply',headers=headers,data=dict(batch=preview.json['batch'],confirm='yes'))
+            self.assertEqual(applied.status_code,200,applied.data)
+            self.assertEqual(applied.json['conflicting'],0)
+        local=self.db_person(person['key'])
+        self.assertEqual(local['released'],1)
+        self.assertEqual(local['physical_printed'],0)
+
+    def test_download_keeps_unsynchronized_local_edits_and_merges_independent_remote_change(self):
+        person=self.create_person()
+        headers=self.csrf(admin=True)
+        with patch('app.requests.request',side_effect=self.transport):
+            preview=self.client.post('/offline/sync/upload/prepare',headers=headers,data=dict(event_id=self.event_id))
+            self.client.post('/offline/sync/upload/run',headers=headers,data=dict(batch=preview.json['batch'],confirm='yes'))
+            with core.app.app_context():
+                core.get_db().execute("UPDATE event_attendees SET contact='unsent local contact',revision=revision+1 WHERE key=?",(person['key'],))
+                core.get_db().commit()
+            with self.cloud.app_context():
+                self.cloud_db().execute('UPDATE event_attendees SET paid=1,revision=revision+1 WHERE key=?',(person['key'],))
+                self.cloud_db().commit()
+            preview=self.client.post('/offline/sync/download/prepare',headers=headers,data=dict(event_key=EVENT))
+            applied=self.client.post('/offline/sync/download/apply',headers=headers,data=dict(batch=preview.json['batch'],confirm='yes'))
+            self.assertEqual(applied.status_code,200,applied.data)
+            self.assertEqual(applied.json['conflicting'],0)
+        local=self.db_person(person['key'])
+        self.assertEqual(local['contact'],'unsent local contact')
+        self.assertEqual(local['paid'],1)
+        with core.app.app_context():self.assertEqual(len(core.pending_records(self.event_id)),1)
+
+    def test_first_connection_downloads_active_event_without_an_event_choice(self):
+        settings=core.load_settings();settings.pop('website_event_key',None);core.save_settings(settings)
+        headers=self.csrf(admin=True)
+        with patch('app.requests.request',side_effect=self.transport):
+            result=self.client.post('/offline/sync/connect',headers=headers,data=dict(website_url='https://website.test',website_password='website-password'))
+        self.assertEqual(result.status_code,200,result.data)
+        self.assertIn('/enroll',self.calls[0][1])
+        self.assertTrue(any('/snapshot' in url for method,url in self.calls))
+        self.assertEqual(core.load_settings()['website_event_key'],EVENT)
+        self.assertNotIn('website-password',Path(core.data_path('settings.json')).read_text())
+        with patch('app.requests.request',side_effect=AssertionError('Startup must use its cached event')):
+            self.assertEqual(self.client.get('/event-registration?tab=admin').status_code,200)
+
+    def test_native_setup_can_download_without_a_browser_request_context(self):
+        with patch('app.requests.request',side_effect=self.transport),core.app.app_context():
+            result=core.setup_website_event('https://website.test','website-password')
+            self.assertTrue(result['ok'])
+            self.assertEqual(core.event_current()['key'],EVENT)
+
+    def test_website_active_event_replaces_seed_without_reassigning_old_registrations(self):
+        person=self.create_person(paid=1)
+        old_key='d'*32
+        with core.app.app_context():
+            core.get_db().execute('UPDATE registration_events SET key=? WHERE id=?',(old_key,self.event_id));core.get_db().commit()
+        headers=self.csrf(admin=True)
+        with patch('app.requests.request',side_effect=self.transport):
+            result=self.client.post('/offline/sync/connect',headers=headers,data=dict(website_url='https://website.test',website_password='website-password'))
+        self.assertEqual(result.status_code,200,result.data)
+        saved=self.db_person(person['key'])
+        self.assertEqual(saved['created_at'],person['created_at'])
+        self.assertEqual(saved['event_id'],self.event_id)
+        with core.app.app_context():
+            self.assertEqual(core.event_current()['key'],EVENT)
+            self.assertNotEqual(core.event_current()['id'],self.event_id)
+            self.assertEqual(core.get_db().execute('SELECT key FROM registration_events WHERE id=?',(self.event_id,)).fetchone()[0],old_key)
+        self.assertEqual(self.client.post('/offline/sync/link-event',headers=headers,data=dict(event_id=self.event_id,event_key=EVENT,confirm='LINK')).status_code,403)
+
+    def test_no_active_website_event_blocks_first_setup_without_overwriting_local_data(self):
+        person=self.create_person()
+        with self.cloud.app_context():
+            self.cloud_db().execute('UPDATE registration_events SET active=0');self.cloud_db().commit()
+        headers=self.csrf(admin=True)
+        with patch('app.requests.request',side_effect=self.transport):
+            result=self.client.post('/offline/sync/connect',headers=headers,data=dict(website_url='https://website.test',website_password='website-password'))
+        self.assertEqual(result.status_code,400)
+        self.assertIn('exactly one active',result.json['error'])
+        self.assertEqual(self.db_person(person['key'])['created_at'],person['created_at'])
+
+    def test_local_event_editing_selection_and_query_overrides_are_disabled(self):
+        headers=self.csrf(admin=True)
+        for route in ['/event-registration/admin/event/save','/event-registration/admin/event/preview',f'/event-registration/admin/event/{self.event_id}/delete',f'/offline/events/{self.event_id}/activate','/offline/sync/link-event']:
+            self.assertEqual(self.client.post(route,headers=headers).status_code,403)
+        page=self.client.get('/event-registration?tab=admin&event=9999')
+        self.assertIn('District Convention 2026',page.text)
+        for control in ['eventAdminSelect','eventCreateButton','eventEditButton','eventConfigForm']:
+            self.assertNotIn('id="'+control+'"',page.text)
+        page=self.client.get('/offline/sync')
+        for control in ['remoteEvent','linkEventForm','data-activate-event']:
+            self.assertNotIn(control,page.text)
+
+
+class DesktopTests(RegistrationFixture):
+    def setUp(self):
+        super().setUp()
+        from werkzeug.test import Client
+        from werkzeug.wrappers import Response
+        class LoopbackClient(Client):
+            def open(self,*args,**kwargs):
+                overrides=kwargs.setdefault('environ_overrides',{})
+                overrides.setdefault('REMOTE_ADDR','127.0.0.1')
+                return super().open(*args,**kwargs)
+        self.host=launcher.DesktopHost(core,testing=True)
+        self.host.host='127.0.0.1:9090'
+        self.host.storage_ready=True
+        self.host.state.update(server_ready=True,progress=100)
+        self.desktop=LoopbackClient(self.host,Response)
+        self.base='http://127.0.0.1:9090'
+        page=self.desktop.get('/_desktop/',base_url=self.base)
+        self.assertEqual(page.status_code,200,page.text)
+        self.token=re.search(r'name="desktop-csrf" content="([^"]+)"',page.text).group(1)
+        self.addCleanup(self.host.stop)
+
+    def desktop_post(self,path,data=None,**kwargs):
+        response=self.desktop.post('/_desktop/'+path,base_url=self.base,json=data or {},
+                                   headers={'X-CSRF-Token':self.token},**kwargs)
+        if response.is_json and response.json.get('csrf'):self.token=response.json['csrf']
+        return response
+
+    def unlock(self):
+        response=self.desktop_post('login',dict(password='Abcdef'))
+        self.assertEqual(response.status_code,200,response.text)
+
+    def test_workspace_requires_password_and_phone_cannot_spoof_desktop_access(self):
+        self.assertEqual(self.desktop.get('/event-registration?tab=admin',base_url=self.base).status_code,302)
+        self.assertEqual(self.desktop_post('login',dict(password='Wrong')).status_code,403)
+        self.unlock()
+        page=self.desktop.get('/event-registration?tab=admin',base_url=self.base)
+        self.assertEqual(page.status_code,200)
+        self.assertIn('id="eventSettingsButton"',page.text)
+        self.assertIn('iowo_workspace=',page.headers.get('Set-Cookie',''))
+        self.assertNotIn('; Secure',page.headers.get('Set-Cookie',''))
+        phone=self.client.get('/event-registration?tab=admin',headers={'X-IOWO-Desktop':'true'})
+        self.assertNotIn('id="eventSettingsButton"',phone.text)
+        self.assertEqual(self.desktop.get('/_desktop/state',base_url='http://evil.example:9090').status_code,403)
+        self.assertEqual(self.desktop.get('/_desktop/state',base_url=self.base,environ_overrides={'REMOTE_ADDR':'192.168.137.2'}).status_code,403)
+
+    def test_connected_devices_use_hotspot_associations_and_protect_names(self):
+        info=dict(ok=True,hotspot_on=True,devices=[
+            dict(mac='02-00-00-00-00-01',hostnames=['192.168.137.2','Registration phone']),
+            dict(mac='02:00:00:00:00:01',hostnames=['Registration phone']),
+            dict(mac='02:00:00:00:00:02',hostnames=['192.168.137.3'])])
+        with patch('launcher.windows_info',return_value=info) as inspect,patch('requests.request',side_effect=AssertionError('Device monitoring must stay local')):
+            self.host.refresh_clients()
+        inspect.assert_called_once_with('Clients')
+        self.assertNotIn('connected_devices',self.desktop.get('/_desktop/state',base_url=self.base).json)
+        self.unlock()
+        status=self.desktop.get('/_desktop/state',base_url=self.base).json['connected_devices']
+        self.assertEqual(status['count'],2)
+        self.assertEqual(status['devices'][0]['name'],'Registration phone')
+        self.assertEqual(status['devices'][1]['addresses'],['192.168.137.3'])
+        self.assertTrue(status['devices'][1]['name'].startswith('Unnamed device'))
+        with patch('launcher.windows_info',return_value=dict(ok=True,hotspot_on=True,devices=[])):
+            self.host.refresh_clients()
+        self.assertEqual(self.host.connected_devices['count'],0)
+        self.assertEqual(self.host.connected_devices['devices'],[])
+
+    def test_device_check_failure_is_unavailable_instead_of_a_false_zero(self):
+        self.host.connected_devices=dict(available=True,count=1,devices=[dict(name='Old device')])
+        with patch('launcher.windows_info',return_value=dict(ok=False,error='Test device check timeout')):
+            self.host.refresh_clients()
+        self.assertFalse(self.host.connected_devices['available'])
+        self.assertIsNone(self.host.connected_devices['count'])
+        self.assertEqual(self.host.connected_devices['devices'],[])
+
+    def test_password_change_uses_six_letters_and_invalidates_old_phone_sessions(self):
+        self.unlock()
+        self.assertEqual(self.desktop_post('password',dict(password='abc12!',confirm='abc12!')).status_code,400)
+        self.assertEqual(self.desktop_post('password',dict(password='abcdefg',confirm='abcdefg')).status_code,400)
+        self.assertEqual(self.desktop_post('password',dict(password='Ghijkl',confirm='ghijkl')).status_code,400)
+        self.assertEqual(self.desktop_post('password',dict(password='Ghijkl',confirm='Ghijkl')).status_code,200)
+        self.assertTrue(core.event_password_matches('Ghijkl'))
+        self.assertFalse(core.event_password_matches('Abcdef'))
+        self.assertNotIn('Ghijkl',Path(core.data_path('settings.json')).read_text())
+        self.assertTrue(self.desktop.get('/_desktop/state',base_url=self.base).json['unlocked'])
+
+    def test_required_steps_cannot_be_skipped_optional_choices_are_preserved(self):
+        self.unlock()
+        for step in ('storage','password','event'):
+            self.assertEqual(self.desktop_post('step',dict(step=step,status='skipped')).status_code,400)
+            self.assertEqual(self.desktop_post('step',dict(step=step,status='done')).status_code,200)
+        self.assertTrue(self.host.registration_ready())
+        self.assertEqual(self.desktop_post('step',dict(step='hotspot',status='done')).status_code,400)
+        self.assertEqual(self.desktop_post('step',dict(step='hotspot',status='skipped')).status_code,200)
+        self.assertEqual(core.load_settings()['desktop_setup']['hotspot']['status'],'skipped')
+        self.assertEqual(self.desktop_post('lock').status_code,200)
+        self.assertEqual(self.desktop.get('/offline/sync',base_url=self.base).status_code,302)
+
+    def test_setup_requires_csrf_and_never_performs_website_exchange(self):
+        self.unlock()
+        with patch('requests.request',side_effect=AssertionError('Unrequested website exchange')):
+            self.assertEqual(self.desktop.post('/_desktop/step',base_url=self.base,json=dict(step='printer',status='skipped')).status_code,403)
+            self.assertEqual(self.desktop.get('/_desktop/state',base_url=self.base).status_code,200)
+            self.assertEqual(self.desktop_post('step',dict(step='printer',status='skipped')).status_code,200)
+
+    def test_existing_password_cannot_be_overwritten_without_unlocking(self):
+        self.assertEqual(self.desktop_post('password',dict(password='Ghijkl',confirm='Ghijkl')).status_code,403)
+        self.assertTrue(core.event_password_matches('Abcdef'))
+        settings=core.load_settings();settings['admin_password_hash']='';settings.pop('admin_password_policy',None);core.save_settings(settings)
+        self.assertEqual(self.desktop_post('password',dict(password='Ghijkl',confirm='Ghijkl')).status_code,200)
+        self.assertTrue(self.desktop.get('/_desktop/state',base_url=self.base).json['unlocked'])
+
+    def test_selected_backup_destination_contains_restorable_records(self):
+        self.create_person()
+        folder=self.root/'external-backup';folder.mkdir()
+        settings=core.load_settings();settings['backup_directory']=str(folder);core.save_settings(settings)
+        self.unlock()
+        result=self.desktop_post('action/backup')
+        self.assertEqual(result.status_code,200,result.text)
+        backups=list(folder.glob('*.zip'))
+        self.assertEqual(len(backups),1)
+        core.validate_backup(backups[0])
+
+    def test_failed_hotspot_does_not_prevent_laptop_startup(self):
+        with patch('launcher.windows_info',return_value=dict(ok=False,error='Hotspot unavailable',addresses=[])),patch('requests.request',side_effect=AssertionError('Unexpected website connection')):
+            self.host.prepare()
+        self.assertTrue(self.host.state['server_ready'])
+        self.assertFalse(self.host.state['hotspot_ready'])
+        self.assertEqual(self.host.state['progress'],100)
+        self.assertEqual(self.host.servers,{})
+
+    def test_registration_waits_for_required_setup_and_reconfirms_a_changed_event(self):
+        core.app.config['REGISTRATION_SETUP_CHECK']=self.host.registration_ready
+        self.assertEqual(self.client.post('/event-registration/details').status_code,409)
+        self.unlock()
+        for step in ('storage','password','event'):
+            self.assertEqual(self.desktop_post('step',dict(step=step,status='done')).status_code,200)
+        self.assertTrue(self.host.registration_ready())
+        with core.app.app_context():
+            core.get_db().execute('UPDATE registration_events SET key=? WHERE id=?',('d'*32,self.event_id))
+            core.get_db().commit()
+        self.assertFalse(self.host.registration_ready())
+
+    def test_failed_phone_tls_keeps_hotspot_address_available_for_firewall_setup(self):
+        network=dict(ok=True,addresses=[dict(IPAddress='192.168.137.1')],firewall_ready=False)
+        with patch('launcher.windows_info',return_value=network),patch('launcher.start_server',side_effect=OSError('Test listener failure')):
+            self.host.prepare_phones()
+        self.assertTrue(self.host.state['hotspot_ready'])
+        self.assertFalse(self.host.state['phone_ready'])
+        self.assertEqual(self.host.state['local_address'],'192.168.137.1')
+        self.assertEqual(self.host.servers,{})
+
+
+class CertificateTests(unittest.TestCase):
+    def test_idle_tcp_connection_does_not_block_other_tls_handshakes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            certificates=launcher.ensure_certificates(directory,[])
+            server=launcher.start_server(core.app,'127.0.0.1',0,certificates)
+            port=server.socket.getsockname()[1]
+            idle=socket.create_connection(('127.0.0.1',port))
+            try:
+                time.sleep(.15)
+                started=time.monotonic()
+                result=launcher.local_health('https://127.0.0.1:'+str(port)+'/healthz',certificates['ca'])
+                self.assertTrue(result['ok'])
+                self.assertLess(time.monotonic()-started,2.5)
+            finally:
+                idle.close();server.stop()
+    def test_completed_checks_identify_password_and_firewall_actions(self):
+        result=dict(hotspot_ready=True,password_ready=False,event_ready=True,firewall_ready=False)
+        message=launcher.preparation_summary(result)
+        self.assertIn('Admin password',message)
+        self.assertIn('Windows Firewall',message)
+        self.assertNotIn('enable the laptop hotspot',message)
+        self.assertNotIn('94',message)
+        self.assertEqual(launcher.setup_items(dict(hotspot_ready=True,password_ready=True,event_ready=True,firewall_ready=True)),[])
+        # An absent/offline printer is never an unfinished startup requirement.
+        ready_without_printer=dict(hotspot_ready=True,password_ready=True,event_ready=True,firewall_ready=True,printer_ready=False)
+        self.assertEqual(launcher.setup_items(ready_without_printer),[])
+        self.assertTrue(launcher.preparation_summary(ready_without_printer).startswith('Ready.'))
+
+    def test_printer_timeout_is_nonfatal(self):
+        with patch('launcher.os.name','nt'),patch('launcher.subprocess.run',side_effect=__import__('subprocess').TimeoutExpired('printer check',8)):
+            result=launcher.windows_info('Printers')
+        self.assertFalse(result['ok'])
+        self.assertIn('later',result['error'])
+
+    def test_wifi_and_registration_qr_render_at_requested_size(self):
+        payload=launcher.wifi_payload('IOWO; hotspot','test:password')
+        self.assertIn('IOWO\\; hotspot',payload)
+        self.assertIn('test\\:password',payload)
+        for value in [payload,'https://192.168.137.1:5443/']:
+            picture=launcher.qr_picture(value)
+            self.assertEqual(picture.size,(220,220))
+            self.assertGreater(len(picture.getcolors()),1)
+
+    def test_ca_is_stable_and_server_certificate_tracks_detected_address(self):
+        from cryptography import x509
+        with tempfile.TemporaryDirectory() as directory:
+            first=launcher.ensure_certificates(directory,['192.168.137.1'])
+            root=first['ca'].read_bytes()
+            first_leaf=first['certificate'].read_bytes()
+            second=launcher.ensure_certificates(directory,['192.168.137.1'])
+            self.assertEqual(second['certificate'].read_bytes(),first_leaf)
+            third=launcher.ensure_certificates(directory,['192.168.50.1'])
+            self.assertEqual(third['ca'].read_bytes(),root)
+            certificate=x509.load_pem_x509_certificate(third['certificate'].read_bytes())
+            addresses=certificate.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
+            self.assertIn('192.168.50.1',[str(value) for value in addresses.get_values_for_type(x509.IPAddress)])
+
+
+if __name__=='__main__':
+    unittest.main()

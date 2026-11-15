@@ -1,0 +1,20 @@
+{% extends 'base.html' %}
+{% from 'ui_icons.html' import icon %}
+{% block title %}Welcome · IOWO Offline Registration{% endblock %}
+{% block content %}
+<div class="welcome-layout">
+  <div class="welcome-art" aria-hidden="true"></div>
+  <section class="welcome-card">
+    <a class="welcome-brand" href="/"><img src="{{ url_for('static',filename='img/logo.png') }}" alt="District 4"><span>INTERNATIONAL ONE WAY OUTREACH<strong>DISTRICT 4</strong></span></a>
+    <span class="connection-badge"><i></i>CONNECTED TO THE REGISTRATION LAPTOP</span>
+    <h1>A warm welcome.<br><em>Let’s get you registered.</em></h1>
+    <p class="welcome-description">Choose your workspace to get started. Everything works over the local Wi-Fi, even without internet.</p>
+    {% if active %}<div class="welcome-event">{{ icon('calendar') }}<div><strong>{{ active.name }}</strong><span>{{ active.theme }}</span></div></div>{% endif %}
+    <div class="workspace-options">
+      <a class="workspace-card registration" href="{{ url_for('event_registration') }}"><span class="workspace-icon">{{ icon('add-user') }}</span><span><strong>Register a Delegate</strong><small>Enter details, take a photo, and review the ID.</small></span><b aria-hidden="true">→</b></a>
+      <a class="workspace-card admin" href="{{ url_for('event_registration',tab='admin') }}"><span class="workspace-icon">{{ icon('shield') }}</span><span><strong>Admin</strong><small>Payment, printing, and ID release. Password required.</small></span><b aria-hidden="true">→</b></a>
+    </div>
+    <p class="welcome-note">One event. One shared registration desk. Every connected device uses the same laptop database.</p>
+  </section>
+</div>
+{% endblock %}

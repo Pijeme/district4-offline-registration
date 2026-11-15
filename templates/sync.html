@@ -1,0 +1,34 @@
+{% extends 'base.html' %}
+{% from 'ui_icons.html' import icon %}
+{% block title %}Laptop controls · IOWO Offline Registration{% endblock %}
+{% block content %}
+<div class="control-shell" data-csrf="{{ csrf }}">
+  <a class="back-link" href="{{ url_for('event_registration',tab='admin') }}">← Back to Admin</a>
+  <header class="control-heading"><div><span class="eyebrow">LAPTOP CONTROL CENTRE</span><h1>Your registrations, in sync.</h1><p>First setup downloads the website active event after you sign in. Later exchanges start with your click.</p></div><span class="local-badge">{{ 'Website authorized' if connected else 'Local mode' }}</span></header>
+  <p id="controlStatus" class="control-status" role="status" aria-live="polite" hidden></p>
+  <div class="control-grid">
+    <section class="control-card"><span class="card-icon">{{ icon('shield') }}</span><h2>Connect the website</h2><p>Authorize this laptop once using the website’s event-admin password. The local admin password remains separate.</p>
+      <form id="connectionForm"><label>Website address<input name="website_url" type="url" required value="{{ website_url }}"></label><label>Website event-admin password<input name="website_password" type="password" required autocomplete="off"></label><button class="primary-button">{{ 'Reconnect & download active event' if connected else 'Sign in & download active event' }}</button></form>
+    </section>
+    <section class="control-card"><span class="card-icon">{{ icon('download') }}</span><h2>Download online registrations</h2><p>Retrieve the event, source photos, ID artwork, and church directory. Review before merging into the laptop database.</p>
+      <p>The website decides which event is active. No event selection is required.</p><form id="downloadForm"><button class="primary-button" {% if not connected %}disabled{% endif %}>Prepare download of active website event</button></form>
+      <div id="downloadPreview" class="transfer-preview" hidden><p id="downloadDescription"></p><button class="primary-button" id="confirmDownload">Confirm merge into laptop</button></div>
+    </section>
+    <section class="control-card"><span class="card-icon">{{ icon('sync') }}</span><h2>Upload offline changes</h2><p>Preview new and modified registrations, including payment and physical-print confirmations. Original ticket keys and creation times stay intact.</p>
+      <form id="uploadForm">{% if active %}<input type="hidden" name="event_id" value="{{ active.id }}"><p><strong>{{ active.name }}</strong> - {{ events[0].pending }} pending</p>{% endif %}<button class="primary-button" {% if not connected or not active %}disabled{% endif %}>Preview pending uploads</button></form>
+      <div id="uploadPreview" class="transfer-preview" hidden><p id="uploadDescription"></p><div class="table-scroll"><table><thead><tr><th>Delegate</th><th>Created</th><th>Action</th><th>Paid</th></tr></thead><tbody id="uploadRows"></tbody></table></div><button class="primary-button" id="confirmUpload">Confirm upload to website</button></div>
+    </section>
+    <section class="control-card"><span class="card-icon">{{ icon('bookmark') }}</span><h2>Protect your local data</h2><p>Download a complete recovery ZIP containing the registration database, photos, ID artwork, and synchronization history. Save a copy to a USB drive.</p>
+      <form method="post" action="{{ url_for('local_backup') }}"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="primary-button">Download local backup</button></form>
+      <a class="back-link" href="{{ url_for('activity_export') }}">Export activity log (CSV)</a>
+      <p class="fine-print">Restore a backup from the laptop launcher while the server is stopped. Software updates preserve your separate data folder.</p>
+    </section>
+  </div>
+  <section class="control-card"><h2>Website-managed event</h2><p>{{ active.name if active else "Finish Website event setup on the laptop first." }}</p><p class="fine-print">Events and ID designs are managed on the website. This laptop keeps a verified offline copy. Earlier offline collections remain preserved in the database and backups; unrelated event identities are never merged by name.</p></section>
+  {% if conflicts %}<section class="control-card conflicts"><span class="eyebrow">REVIEW REQUIRED</span><h2>{{ conflicts|length }} registration{{ 's' if conflicts|length!=1 }} need your attention</h2><p>Nothing is silently overwritten. Choosing the laptop version prepares it for a later manual upload; it does not upload immediately.</p>
+    {% for item in conflicts %}<article class="conflict-record"><h3>{{ item.local.name }} <small>{{ item.local.created_at }}</small></h3><p>Different fields: {{ item.fields|join(', ') }}</p><div class="table-scroll"><table><thead><tr><th>Field</th><th>Laptop</th><th>Website</th></tr></thead><tbody>{% for field in ['name','birthday','contact','area','church','address','pastor','paid','physical_printed','released','deleted_at'] %}{% if item.local.get(field)!=item.remote.get(field) %}<tr><th>{{ field|replace('_',' ')|title }}</th><td>{{ item.local.get(field,'') }}</td><td>{{ item.remote.get(field,'Unavailable') }}</td></tr>{% endif %}{% endfor %}</tbody></table></div><div class="button-row"><button class="secondary-button" data-resolve="{{ item.ticket_key }}" data-choice="website">Use website version locally</button>{% if 'remote_deleted' not in item.fields %}<button class="secondary-button" data-resolve="{{ item.ticket_key }}" data-choice="laptop">Keep laptop version for next upload</button>{% endif %}</div></article>{% endfor %}
+  </section>{% endif %}
+  <section class="control-card"><h2>Recent laptop activity</h2><div class="table-scroll"><table><thead><tr><th>Time (UTC)</th><th>Action</th><th>Station</th><th>Result</th></tr></thead><tbody>{% for item in activity %}<tr><td>{{ item.occurred_at }}</td><td>{{ item.action|replace('_',' ') }}</td><td>{{ item.station }}</td><td>{{ item.detail }}</td></tr>{% endfor %}</tbody></table></div></section>
+</div>
+<script src="{{ url_for('static',filename='offline.js') }}" defer></script>
+{% endblock %}

@@ -1,0 +1,214 @@
+# IOWO District 4 Offline Registration
+
+Windows laptop companion for delegate registration through the laptop's local
+hotspot. Phones choose **Register a Delegate** or password-protected **Admin**.
+The laptop displays Admin inside its own application window using WebView2. All devices
+share one laptop database. Online exchange is **manual only**. There is no
+automatic printing, Google connection, AI dependency, or meal-scanner module.
+
+## Open or install
+
+This repository contains source code. Executables, local verification reports,
+screenshots, databases, backups, passwords and certificates are excluded from Git.
+The website integration module and patch are included; the archived full website
+application is kept outside version control.
+
+For a fresh source checkout on Windows, prepare and build it with:
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements-build.txt
+.\.venv\Scripts\python.exe -m PyInstaller IOWO-Offline.spec
+```
+
+Then use `Install.cmd`, or run `Run from source.cmd` to develop without building.
+Microsoft WebView2 Runtime must be installed on the laptop.
+
+- **Run immediately:** open `Start IOWO Offline Registration.cmd` or
+  `dist\IOWO Offline Registration 0.2.3.exe`.
+- **Install for your Windows user:** double-click `Install.cmd`. It copies the
+  executable into your user Programs folder and creates Desktop/Start Menu
+  shortcuts. Administrator installation rights and a separate Python installation
+  are not required. Close the running app before installing an update.
+- Microsoft WebView2 Runtime is required. `Install.cmd` checks it. It is already
+  installed on this development laptop. If missing on another laptop, place the
+  Microsoft x64 Evergreen Standalone Installer next to `Install.cmd` as
+  `MicrosoftEdgeWebView2RuntimeInstallerX64.exe` and run installation again.
+  Event startup does not download anything.
+- **Develop/run source:** open `Run from source.cmd` after installing dependencies
+  into `.venv` with `python -m pip install -r requirements-build.txt`.
+
+This initial executable is unsigned. It does not install a Windows service or
+change Windows network settings until you run the application and use its setup
+controls. Its normal preparation attempts to start Mobile Hotspot automatically.
+
+## First opening
+
+1. The splash checks local data and attempts to enable the laptop hotspot. It
+   finishes even when optional phone or printer preparation remains unfinished.
+2. Create/unlock the six-letter software password. Existing passwords remain valid
+   during upgrade until you change them. Show/Hide controls are provided.
+3. On first setup, sign in with the **website event-admin password**. This is the
+   password that unlocks the website Event Registration Admin page. It is separate
+   from the software password and is never saved. Internet is required once here.
+4. That sign-in action automatically authorizes the laptop, downloads and verifies
+   the website's single active event, directory, artwork and existing registrations,
+   and prepares the offline copy. There is no event selector or local event editor.
+5. Guided setup automatically advances past verified steps. Completed steps are
+   greyed out and disabled; unfinished/skipped settings remain available. Phone,
+   firewall, camera, backup and printer preparation can be completed or skipped.
+6. Later openings use the cached event without contacting the website. After you
+   finish the wizard, unlocking goes directly to embedded Admin. Reopen Guided
+   setup for unfinished settings; use the main menu to change the password.
+
+Event creation, editing, deletion, linking and activation are blocked by the
+companion server as well as removed from the interface. Website changes become
+available through a later explicit download of its active event. Registrations
+for a different earlier event are preserved separately, never reassigned by name.
+A recovery backup is created before the initial website event merge.
+
+The laptop workspace is inside WebView2 and needs no manual laptop certificate
+installation. Phones use their own local HTTPS listener, certificate preparation
+and Windows firewall rule. No firewall rule exposes the private desktop listener.
+A missing printer never blocks registration.
+
+## Connected phone counter
+
+The top-right counter beside the readiness badge shows devices currently connected
+to this laptop's Windows hotspot. Click it to open the names and local connection
+details inside the software. It includes connected devices even if their browser
+is closed; this is not a browser-session or registration count.
+
+The list refreshes automatically using a read-only Windows hotspot check. Windows
+may not supply a phone name; those entries show "Unnamed device" with its address
+and hardware identifier. A failed check shows "Devices unavailable" rather than
+claiming nobody is connected. Device information is visible only after unlocking
+and is not saved in registration data, logs or backups. No website is contacted.
+
+## Connect Android and iPhone devices
+
+The main application's **Connect phones** page displays three QR codes:
+
+1. **Join Wi-Fi:** join the laptop's existing hotspot using its current name and password.
+2. **Phone preparation:** a local HTTP page serves only certificate instructions
+   and the laptop's public root certificate. It cannot serve attendee/admin data.
+3. **Open registration:** opens the local HTTPS welcome page.
+
+For iPhone/iPad, download the trust profile, install it from Settings, then enable
+full trust in Settings → General → About → Certificate Trust Settings. For Android,
+install the provided certificate as a CA certificate through the phone's security
+settings. Compare its SHA-256 fingerprint with the laptop before trusting it.
+Only prepare volunteer devices whose operators trust the event laptop. The root
+private key stays in the laptop's per-user data folder and is never shared.
+
+The HTTPS address uses the detected hotspot IP; no internet DNS or external
+certificate service is required. The same root certificate is reused after an
+IP change, while the server certificate is renewed for the new address. Camera
+capture still requires browser camera permission. Test actual Chrome/Safari
+devices before the event; ignoring a browser certificate warning is not a
+substitute for properly trusting the certificate.
+
+Admins on laptop and phones use the existing **All actions / Payment only /
+Print only / Release only** selector. Online exchange and recovery controls are
+restricted to the laptop's loopback connection. Six phones fit within the
+previously tested eight-client hotspot limit; check the actual available limit.
+
+## Registration and printing
+
+The original three-step details → camera → review → confirmation flow is retained.
+Drafts do not consume attendee numbers. Preview IDs are watermarked and contain
+no usable ticket QR. Confirmation is retry-safe and allocates a number atomically.
+Possible matching names/birthdays require explicit duplicate review.
+
+The Print column's select-all checkbox selects only visible IDs that have not
+been confirmed as physically printed. Printed rows have disabled bulk checkboxes;
+use their individual Print button for a deliberate reprint. Selection counts and
+select-all/partial/disabled states follow the current search, area and stage filters.
+A live physical-print confirmation removes that delegate from bulk selection.
+Downloading an ID alone does not make it physically printed.
+
+Use the existing manual print dialog inside the application for 100 × 148 mm ID fronts. Downloads,
+opening a print dialog and sharing never confirm physical printing. Confirm which
+IDs physically printed. Release requires payment and physical-print confirmation,
+and an explicit handover confirmation. No automatic print queue was added.
+
+## Manual website synchronization
+
+The website registration API was deployed to Contabo on 15 November 2026,
+commit f68d1a6. The laptop communicates with that API, never directly with
+Google Sheets or Drive.
+
+Open Admin → gear/settings → **Laptop controls** on the laptop:
+
+1. First-time website sign-in automatically downloads the active event as described
+   above. A revocable laptop token is stored; the website password is not.
+2. Later, **Prepare download of active website event** retrieves and verifies a
+   snapshot. **Confirm merge** applies it locally without an event chooser.
+3. **Preview pending uploads** lists changes for the current cached event without
+   contacting the website. **Confirm upload** sends only those previewed versions.
+4. Review conflicts and errors. Failed records remain pending. Retrying a lost
+   acknowledgement reuses the same durable operation ID to avoid duplicates.
+
+No upload/download runs at startup, on reconnect, after registration, from a
+timer or after a failed operation. A batch continues only as part of the manual
+operation already started; a later retry requires another click.
+
+Event UUIDs and ticket UUIDs stay identical across systems. Original creation
+timestamps are preserved in UTC; lists sort chronologically by those timestamps.
+Local and website attendee sequence numbers are separate stable references,
+because disconnected systems can both allocate the same number. The canonical
+website number is recorded with the local sync baseline. Printed IDs/QRs keep
+the original ticket key and do not contain the local sequence number.
+The QR retains the existing website URL. A newly created offline ticket becomes
+available at that hosted lookup only after its registration is uploaded; the
+registration remains stored and usable on the laptop before then.
+
+Synchronization compares the last shared baseline, local data and website data.
+Independent field changes merge; conflicting changes are shown. Website deletion
+is not silently reversed, and absence from a response never deletes local records.
+Conflict decisions are explicit; keeping the laptop version is only a preparation
+for a later manual upload. Event management is exclusive to the website. Earlier
+local collections with a different event UUID remain in the database/backups;
+the software never silently assigns their registrations to another event.
+
+## Local storage, backups and recovery
+
+Runtime files stay in `%LOCALAPPDATA%\IOWO District4 Offline`, separate from the
+installed executable: `registration.db`, immutable `event_assets`, settings,
+certificate files and backups. Keep this folder during updates. The database uses
+WAL and transactional number/status updates. Only the laptop accesses SQLite;
+phones communicate through HTTPS.
+
+In Laptop controls choose **Download local backup** and save a copy on a USB drive.
+The ZIP contains a consistent SQLite snapshot, all referenced photos/templates,
+sync baselines and audit records. It excludes website tokens, session secrets
+and certificate private keys. Backups contain private attendee information.
+
+Use **Restore backup** in the launcher to validate and stage a recovery ZIP. Close
+registration on phones, close the app and reopen it. Before listeners start, the
+app backs up current data, restores SQLite through its backup API and restores
+verified immutable images. Existing browser sessions are invalidated. Recovery
+does not start an online transfer or automatically print IDs. Keep only the
+recovery copies you need; backup files are not automatically deleted.
+
+Closing the app stops local registration. It leaves an already-running Windows
+hotspot enabled. Keep the laptop powered and awake during the event. A saved
+registration survives printer failure, internet failure and app restart; a form
+that never reached the laptop still needs resubmission from its phone.
+
+## Verification and build
+
+```
+.venv\Scripts\python -m unittest discover -s tests -v
+.venv\Scripts\python launcher.py --self-test --report self-test-source.json
+.venv\Scripts\python launcher.py --preview
+.venv\Scripts\python -m PyInstaller IOWO-Offline.spec
+```
+
+The self-test uses temporary data and verified loopback TLS. It never enables the
+hotspot, trusts certificates, changes the firewall or contacts the website.
+Preview mode shows the splash with animated sample progress and changes no system
+settings. Real radio/driver behavior, iPhone/Android trust and Epson paper output
+must be checked on event equipment before relying on the application.
+
+See `VALIDATION.md`, `SOURCE_PROVENANCE.json` and `website_integration/README.md`.

@@ -1,0 +1,11 @@
+{
+  "base_commit": "5b60033b0c86649c6ae41c44298d1ffa8002d7f3",
+  "files": {
+    "app.py": "753e039e33a9e6d2344c4298a94b0a6db8abed5f858d40eff76577b5193b84db",
+    "registration_sync.py": "c44f4c59e767f371835a0f0d947695c10d47bacf22d1f45ec77d89b72c58a810"
+  },
+  "production_deployed": true,
+  "production_commit": "f68d1a64b385289527cb25208f910d968fbfdf76",
+  "backup_directory": "/home/developer/backups/offline-registration-sync-20261115T115727Z",
+  "live_unauthenticated_api_status": 401
+}
