@@ -812,7 +812,7 @@ def event_registration():
         csrf=event_csrf(), churches=churches, areas=areas, draft=draft, form_key=session['event_form_key'],
         today=utc_now().astimezone(PH_TZ or timezone(timedelta(hours=8))).date().isoformat(), event_types=EVENT_TYPES,
         meal_sessions=meal_sessions,meal_totals=meal_totals,
-        registered_count=registered_count,
+        registered_count=registered_count,website_connected=bool(load_settings().get('website_token')),
         completed_count=sum(bool(p['paid'] and p['physical_printed'] and p['released']) for p in attendees),
         pending_deletions=0,
         registration_preview=bool(active and tab=='registration' and utc_now()<EVENT_REGISTRATION_OPENS_AT

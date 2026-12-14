@@ -55,15 +55,25 @@
         </article></div>
       </section>
       <section id="phonesPage" class="page" hidden>
-        <p>On each phone, scan these codes in order. Phones use their browser; the laptop workspace stays inside this software.</p>
-        <p id="phoneUnavailable" class="error" hidden>Phone hosting is not ready. Activate the hotspot in Guided setup, then retry.</p>
-        <div class="actions"><button data-action="hotspot">Retry phone hosting</button></div>
-        <div class="qr-grid" id="phoneCodes">
-          <article><h2>1 · Join laptop Wi-Fi</h2><img data-qr="wifi" alt="Wi-Fi connection QR"><p id="wifiName"></p></article>
-          <article><h2>2 · Prepare phone</h2><img data-qr="trust" alt="Phone certificate setup QR"><p>Trust this laptop certificate once.</p></article>
-          <article><h2>3 · Open registration</h2><img data-qr="registration" alt="Registration address QR"><p>Register a Delegate or Admin</p></article>
+        <p>Choose how your phones connect. The connection and QR codes update when you select a method or laptop adapter.</p>
+        <div class="network-controls">
+          <div class="actions" role="group" aria-label="Phone connection method">
+            <button type="button" data-network-mode="wifi">All Wi-Fi · Recommended</button>
+            <button type="button" data-network-mode="lan">LAN</button>
+            <button type="button" data-network-mode="phone-hotspot">Phone hotspot</button>
+            <button type="button" data-network-mode="laptop-hotspot">Laptop hotspot</button>
+          </div>
+          <p id="networkAdvice" role="status"></p>
+          <div id="adapterControls" hidden><label for="networkAdapter">Laptop adapter</label><select id="networkAdapter"></select><button type="button" data-action="network-inspect">Check adapters</button></div>
+          <div class="actions"><button type="button" id="connectNetwork" class="primary">Retry connection</button><button type="button" data-action="wifi-settings">Windows Wi-Fi settings</button><button type="button" data-action="hotspot-settings">Windows hotspot settings</button><button type="button" data-action="firewall">Allow phone connections</button><button type="button" data-action="verify-firewall">Verify firewall</button></div>
+          <p id="networkStatus" role="status"></p>
         </div>
-        <details><summary>Certificate and camera preparation</summary><p>iPhone/iPad: install the downloaded profile in Settings, then enable full trust under General → About → Certificate Trust Settings. Android: install the downloaded laptop certificate as a CA certificate in security settings. Then open the registration QR and allow camera access.</p><p>Verify this certificate fingerprint with the laptop before installing:</p><code id="fingerprint"></code></details>
+        <p id="phoneUnavailable" class="error" hidden>Phone hosting is not ready. Prepare the selected connection, then allow phone connections through the firewall.</p>
+        <div class="qr-grid" id="phoneCodes">
+          <article><h2 id="joinNetworkTitle">1 · Join laptop Wi-Fi</h2><img id="wifiCode" data-qr="wifi" alt="Wi-Fi connection QR"><p id="joinNetworkHelp" hidden></p><p id="wifiName"></p></article>
+          <article><h2>2 · Open registration</h2><img data-qr="registration" alt="Registration address QR"><p>Register a Delegate or Admin</p><p id="registrationAddress"></p></article>
+        </div>
+        <details><summary>Connection help &amp; advanced camera setup</summary><p>Join the same trusted network and scan Open registration. Check that the browser address matches the laptop address above. If a browser warning appears, review its details and continue only if you trust this laptop. Allow camera access when asked.</p><p>If the camera remains blocked, scan this optional setup code to install and trust the laptop certificate. Some browsers require this before camera access works.</p><img class="trust-qr" data-qr="trust" alt="Advanced phone certificate setup QR"><p id="setupAddress"></p><p>iPhone/iPad: install the downloaded profile in Settings, then enable full trust under General → About → Certificate Trust Settings. Android: install the downloaded laptop certificate as a CA certificate in security settings.</p><p>Verify this certificate fingerprint with the laptop before installing:</p><code id="fingerprint"></code><p>If the page will not open, check the Windows firewall rule and router guest-network or AP/client isolation settings. After a network address changes, check adapters and prepare the connection again.</p></details>
       </section>
       <section id="diagnosticsPage" class="page" hidden><div id="diagnosticList"></div><div class="actions"><button data-action="retry">Recheck preparation</button><button data-action="restore" data-confirm="Restore a backup on the next opening? Current data will be backed up before restoring. Close registration on phones before restarting.">Restore backup…</button></div><p id="dataFolder"></p></section>
       <section id="passwordPage" class="page" hidden><article class="setup-card narrow"><h2>Change software password</h2><p>Use exactly six letters, A–Z or a–z. Uppercase and lowercase are different. This password also unlocks Admin on connected phones.</p><form id="passwordForm"><label for="newPassword">New six-letter password</label><div class="password-field"><input id="newPassword" type="password" pattern="[A-Za-z]{6}" minlength="6" maxlength="6" autocomplete="new-password" required><button type="button" data-show="newPassword" aria-pressed="false">Show</button></div><label for="newConfirm">Confirm password</label><div class="password-field"><input id="newConfirm" type="password" pattern="[A-Za-z]{6}" minlength="6" maxlength="6" autocomplete="new-password" required><button type="button" data-show="newConfirm" aria-pressed="false">Show</button></div><button type="submit" class="primary">Save password</button></form></article></section>

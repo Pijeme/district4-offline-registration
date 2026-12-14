@@ -1,5 +1,6 @@
 {% extends 'base.html' %}
 {% from 'ui_icons.html' import icon %}
+{% from '_website_transfers.html' import download, upload %}
 {% block title %}Event Registration · District 4{% endblock %}
 {% block content %}
 <link rel="stylesheet" href="{{ url_for('static',filename='event_registration.css',v='14') }}">
@@ -98,10 +99,19 @@
     </dialog>
 
     <section class="event-panel event-toolbar">
-      <div class="event-admin-live"><span class="event-live-count"><i aria-hidden="true"></i><strong id="eventLiveCount">{{ registered_count }}</strong> registered</span><button class="event-btn secondary" id="eventRefresh" type="button">Refresh</button><span id="eventLiveStatus" role="status">Checking for updates…</span></div>
+      <div class="event-admin-live"><span class="event-live-count"><i aria-hidden="true"></i><strong id="eventLiveCount">{{ registered_count }}</strong> registered</span><button class="event-btn secondary" id="eventRefresh" type="button">Refresh</button><span id="eventLiveStatus" role="status">Checking for updates…</span>{% if desktop %}<div class="event-website-actions"><button class="event-btn secondary" type="button" data-transfer="download" aria-haspopup="dialog" aria-controls="websiteTransferDialog">{{ icon('download') }}Download changes from website</button><button class="event-btn" type="button" data-transfer="upload" aria-haspopup="dialog" aria-controls="websiteTransferDialog">{{ icon('sync') }}Upload local changes to website</button></div>{% endif %}</div>
       <label class="event-view-select">Show actions<select id="eventAdminView"><option value="all">All actions</option><option value="payment">Payment only</option><option value="print">Print only</option><option value="release">Release only</option></select></label>
       <div class="event-filters"><label>Search attendees<input type="search" id="eventSearch" placeholder="Name, area, church or address"></label><label>Sort by<select id="eventSort"><option value="created">Creation date and time</option><option value="number">Local attendee number</option><option value="area">Area number</option><option value="church">Church name</option><option value="name">Attendee name</option></select></label><label>Area<select id="eventFilterArea"><option value="">All areas</option>{% for area in attendees|map(attribute='area')|unique|sort %}<option value="{{ area }}">Area {{ area }}</option>{% endfor %}</select></label></div>
     </section>
+    {% if desktop %}
+    <dialog id="websiteTransferDialog" class="event-dialog" data-csrf="{{ csrf }}" aria-labelledby="websiteTransferTitle">
+      <div class="event-heading"><h2 id="websiteTransferTitle">Website changes</h2><button class="event-close" id="websiteTransferClose" type="button" aria-label="Close website transfer">&times;</button></div>
+      <p id="controlStatus" class="control-status" role="status" aria-live="polite" hidden></p>
+      {% if not website_connected %}<p>Authorize this laptop in <a href="{{ url_for('sync_page') }}">Sync &amp; backups</a> before transferring changes.</p>{% endif %}
+      {{ download(website_connected) }}{{ upload(website_connected, active) }}
+      <p><a href="{{ url_for('sync_page') }}">Review conflicts, connection &amp; backups</a></p><p class="event-help">Website transfers start only when you click. Failed transfers remain available for a manual retry.</p>
+    </dialog>
+    {% endif %}
     <div class="event-processing-tabs" role="tablist" aria-label="Delegate processing">
       <button class="active" id="eventProcessingTab" role="tab" aria-selected="true" data-stage="processing">For Processing <span id="eventProcessingCount">{{ attendees|length - completed_count }}</span></button>
       <button id="eventCompletedTab" role="tab" aria-selected="false" data-stage="completed">Completed Delegates <span id="eventCompletedCount">{{ completed_count }}</span></button>
@@ -197,4 +207,5 @@
   <dialog id="eventConfirmDialog" class="event-dialog event-confirm-dialog"><h2>Change status?</h2><p id="eventConfirmMessage"></p><label id="eventConfirmPasswordLabel" hidden>Event admin password<input id="eventConfirmPassword" type="password" autocomplete="off" maxlength="256"></label><div class="event-actions"><button class="event-btn" id="eventConfirmYes">Yes, change status</button><button class="event-btn secondary" id="eventConfirmCancel">Cancel</button></div></dialog>
 </div>
 <script src="{{ url_for('static',filename='event_registration.js',v='22') }}" defer></script>
+{% if desktop and admin and view=='main' and tab=='admin' %}<script src="{{ url_for('static',filename='offline.js') }}" defer></script>{% endif %}
 {% endblock %}

@@ -15,7 +15,7 @@ import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, nullcontext
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from flask import Flask, g
 from PIL import Image
@@ -540,6 +540,7 @@ class DesktopTests(RegistrationFixture):
         self.assertEqual(self.desktop.get('/_desktop/state',base_url=self.base,environ_overrides={'REMOTE_ADDR':'192.168.137.2'}).status_code,403)
 
     def test_connected_devices_use_hotspot_associations_and_protect_names(self):
+        settings=core.load_settings();settings.update(phone_network_mode='laptop-hotspot',phone_network_priority='wifi-first-v1');core.save_settings(settings)
         info=dict(ok=True,hotspot_on=True,devices=[
             dict(mac='02-00-00-00-00-01',hostnames=['192.168.137.2','Registration phone']),
             dict(mac='02:00:00:00:00:01',hostnames=['Registration phone']),
@@ -560,6 +561,7 @@ class DesktopTests(RegistrationFixture):
         self.assertEqual(self.host.connected_devices['devices'],[])
 
     def test_device_check_failure_is_unavailable_instead_of_a_false_zero(self):
+        settings=core.load_settings();settings.update(phone_network_mode='laptop-hotspot',phone_network_priority='wifi-first-v1');core.save_settings(settings)
         self.host.connected_devices=dict(available=True,count=1,devices=[dict(name='Old device')])
         with patch('launcher.windows_info',return_value=dict(ok=False,error='Test device check timeout')):
             self.host.refresh_clients()
@@ -616,12 +618,114 @@ class DesktopTests(RegistrationFixture):
         core.validate_backup(backups[0])
 
     def test_failed_hotspot_does_not_prevent_laptop_startup(self):
+        settings=core.load_settings();settings.update(phone_network_mode='laptop-hotspot',phone_network_priority='wifi-first-v1');core.save_settings(settings)
         with patch('launcher.windows_info',return_value=dict(ok=False,error='Hotspot unavailable',addresses=[])),patch('requests.request',side_effect=AssertionError('Unexpected website connection')):
             self.host.prepare()
         self.assertTrue(self.host.state['server_ready'])
         self.assertFalse(self.host.state['hotspot_ready'])
         self.assertEqual(self.host.state['progress'],100)
         self.assertEqual(self.host.servers,{})
+
+    def test_all_wifi_is_initial_priority_and_later_deliberate_choices_are_saved(self):
+        settings=core.load_settings();settings.update(phone_network_mode='laptop-hotspot',phone_network_address='192.168.137.1');core.save_settings(settings)
+        actions=[]
+        def inspect(action,**options):
+            actions.append(action)
+            if action=='Networks':return dict(ok=True,addresses=[dict(IPAddress='192.168.1.20',InterfaceAlias='Wi-Fi',kind='wifi')])
+            if action=='Start':return dict(ok=True,ssid='Test laptop hotspot',password='test-key',addresses=[dict(IPAddress='192.168.137.1')])
+            return dict(ok=True,firewall_ready=True)
+        with patch('launcher.windows_info',side_effect=inspect),patch('launcher.current_wifi_details',return_value={}),patch('launcher.start_server',side_effect=lambda *args:Mock()),patch('launcher.local_health',return_value=dict(application='IOWO Offline Registration')),patch('requests.request',side_effect=AssertionError('Startup must stay local')):
+            self.assertEqual(self.host.snapshot()['network_mode'],'wifi')
+            self.host.prepare()
+            self.assertNotIn('Start',actions)
+            self.assertEqual(self.host.state['phone_url'],'https://192.168.1.20:5443/')
+            self.assertEqual(core.load_settings()['phone_network_mode'],'wifi')
+            self.host.prepare_phones('laptop-hotspot')
+            self.assertEqual(self.host.preferred_phone_network(),'laptop-hotspot')
+            self.host.prepare_phones()
+            self.assertEqual(actions[-1],'Start')
+
+    def test_shared_network_modes_bind_only_selected_adapter_without_starting_hotspot(self):
+        interfaces=[dict(IPAddress='192.168.1.20',InterfaceAlias='Wi-Fi',kind='wifi'),
+                    dict(IPAddress='10.0.0.20',InterfaceAlias='Ethernet',kind='lan'),
+                    dict(IPAddress='127.0.0.1',InterfaceAlias='Invalid',kind='wifi')]
+        def inspect(action,**options):
+            if action=='Networks':return dict(ok=True,addresses=interfaces)
+            self.assertEqual(action,'Inspect')
+            self.assertIn(options['HotspotAddress'],['192.168.1.20','10.0.0.20'])
+            return dict(ok=True,firewall_ready=True)
+        with patch('launcher.windows_info',side_effect=inspect),patch('launcher.start_server',side_effect=lambda *args:Mock()) as server,patch('launcher.local_health',return_value=dict(application='IOWO Offline Registration')),patch('requests.request',side_effect=AssertionError('Local networking must not contact website')):
+            for mode,address in [('wifi','192.168.1.20'),('phone-hotspot','192.168.1.20'),('lan','10.0.0.20')]:
+                previous=list(self.host.servers.values())
+                self.host.prepare_phones(mode,address)
+                for old in previous:old.stop.assert_called_once()
+                self.assertTrue(self.host.state['phone_ready'])
+                self.assertEqual(self.host.state['phone_url'],'https://'+address+':5443/')
+                self.assertEqual(core.load_settings()['phone_network_mode'],mode)
+                self.assertEqual({call.args[1] for call in server.call_args_list[-2:]},{address})
+                self.assertNotIn('127.0.0.1',[item['IPAddress'] for item in self.host.network_interfaces])
+            self.unlock()
+            self.assertEqual(self.desktop.get('/_desktop/qr/wifi',base_url=self.base).status_code,404)
+            self.assertEqual(self.desktop.get('/_desktop/qr/registration',base_url=self.base).status_code,200)
+            self.host.refresh_clients()
+            self.assertFalse(self.host.connected_devices['available'])
+            self.assertIsNone(self.host.connected_devices['count'])
+
+    def test_wifi_qr_uses_selected_connected_profile_and_rejects_old_images(self):
+        self.unlock()
+        details=dict(ssid='Router Wi-Fi',password='temporary-test-key',wifi_qr_available=True,wifi_auth='WPA',wifi_hidden=False)
+        interfaces=[dict(IPAddress='192.168.1.20',InterfaceAlias='Wi-Fi',InterfaceGuid='test-guid',kind='wifi')]
+        def inspect(action,**options):
+            return dict(ok=True,addresses=interfaces) if action=='Networks' else dict(ok=True,firewall_ready=True)
+        with patch('launcher.windows_info',side_effect=inspect),patch('launcher.current_wifi_details',return_value=details) as profile,patch('launcher.start_server',side_effect=lambda *args:Mock()),patch('launcher.local_health',return_value=dict(application='IOWO Offline Registration')):
+            # Mode clicks omit an address and select a freshly detected matching adapter.
+            self.host.prepare_phones('wifi')
+            profile.assert_called_with('test-guid')
+            self.assertEqual(self.host.snapshot()['ssid'],'Router Wi-Fi')
+            old_revision=self.host.network['revision']
+            with patch('launcher.qr_picture',return_value=Image.new('RGB',(240,240))) as qr:
+                response=self.desktop.get('/_desktop/qr/wifi?mode=wifi&address=192.168.1.20&revision='+old_revision,base_url=self.base)
+                self.assertEqual(response.status_code,200)
+                self.assertIn('S:Router Wi-Fi;',qr.call_args.args[0])
+                self.assertIn('P:temporary-test-key;',qr.call_args.args[0])
+            self.assertNotIn('temporary-test-key',self.desktop.get('/_desktop/state',base_url=self.base).text)
+            self.assertNotIn('temporary-test-key',Path(core.data_path('settings.json')).read_text())
+            self.host.prepare_phones('phone-hotspot')
+            self.assertEqual(self.desktop.get('/_desktop/qr/registration?revision='+old_revision,base_url=self.base).status_code,404)
+            self.assertEqual(self.desktop.get('/_desktop/qr/registration?mode=wifi',base_url=self.base).status_code,404)
+            self.host.busy=True
+            self.assertEqual(self.desktop.get('/_desktop/qr/wifi',base_url=self.base).status_code,404)
+            self.host.busy=False
+        self.assertEqual(self.desktop_post('lock').status_code,200)
+        self.assertEqual(self.desktop.get('/_desktop/qr/wifi',base_url=self.base).status_code,403)
+
+    def test_missing_or_wrong_adapter_preserves_running_connection_and_laptop_startup(self):
+        old=Mock();self.host.servers={'existing':old}
+        with patch('launcher.windows_info',return_value=dict(ok=True,addresses=[dict(IPAddress='192.168.1.20',kind='wifi')])):
+            for mode,address in [('wifi','192.168.1.99'),('lan','192.168.1.20')]:
+                with self.assertRaises(ValueError):self.host.prepare_phones(mode,address)
+            old.stop.assert_not_called()
+            self.assertNotIn('phone_network_mode',core.load_settings())
+            settings=core.load_settings();settings.update(phone_network_mode='wifi',phone_network_address='192.168.1.99',phone_network_priority='wifi-first-v1');core.save_settings(settings)
+            self.host.prepare()
+            self.assertEqual(self.host.state['progress'],100)
+            self.assertTrue(self.host.state['server_ready'])
+
+    def test_admin_transfer_buttons_are_desktop_only_and_page_loads_do_not_transfer(self):
+        with patch('requests.request',side_effect=AssertionError('Pages and previews must not exchange online')):
+            self.unlock()
+            page=self.desktop.get('/event-registration?tab=admin',base_url=self.base)
+            self.assertIn('data-transfer="download"',page.text)
+            self.assertIn('data-transfer="upload"',page.text)
+            self.assertIn('id="confirmUpload"',page.text)
+            self.assertIn('id="confirmDownload"',page.text)
+            self.csrf(admin=True)
+            phone=self.client.get('/event-registration?tab=admin',environ_overrides={'REMOTE_ADDR':'192.168.1.22'})
+            self.assertNotIn('data-transfer=',phone.text)
+            self.assertNotIn('id="websiteTransferDialog"',phone.text)
+        self.assertEqual(self.desktop_post('network',dict(mode='invalid')).status_code,400)
+        self.assertEqual(self.desktop_post('network',dict(mode='wifi',address='127.0.0.1')).status_code,400)
+        self.assertEqual(self.desktop.post('/_desktop/network',base_url=self.base,json=dict(mode='wifi',address='192.168.1.20')).status_code,403)
 
     def test_registration_waits_for_required_setup_and_reconfirms_a_changed_event(self):
         core.app.config['REGISTRATION_SETUP_CHECK']=self.host.registration_ready
@@ -638,7 +742,7 @@ class DesktopTests(RegistrationFixture):
     def test_failed_phone_tls_keeps_hotspot_address_available_for_firewall_setup(self):
         network=dict(ok=True,addresses=[dict(IPAddress='192.168.137.1')],firewall_ready=False)
         with patch('launcher.windows_info',return_value=network),patch('launcher.start_server',side_effect=OSError('Test listener failure')):
-            self.host.prepare_phones()
+            self.host.prepare_phones('laptop-hotspot')
         self.assertTrue(self.host.state['hotspot_ready'])
         self.assertFalse(self.host.state['phone_ready'])
         self.assertEqual(self.host.state['local_address'],'192.168.137.1')
@@ -646,6 +750,20 @@ class DesktopTests(RegistrationFixture):
 
 
 class CertificateTests(unittest.TestCase):
+    def test_wifi_profile_sharing_requires_personal_plaintext_or_open_network(self):
+        def document(authentication='WPA2PSK',encryption='AES',protected='false',password='test-only-password'):
+            return f'''<WLANProfile xmlns="http://www.microsoft.com/networking/WLAN/profile/v1"><SSIDConfig><SSID><name>Test router</name></SSID><nonBroadcast>true</nonBroadcast></SSIDConfig><MSM><security><authEncryption><authentication>{authentication}</authentication><encryption>{encryption}</encryption></authEncryption><sharedKey><protected>{protected}</protected><keyMaterial>{password}</keyMaterial></sharedKey></security></MSM></WLANProfile>'''
+        personal=launcher.wifi_profile_details(document())
+        self.assertTrue(personal['wifi_qr_available'])
+        self.assertTrue(personal['wifi_hidden'])
+        for profile in [document(protected='true'),document(authentication='WPA2'),document(password='')]:
+            details=launcher.wifi_profile_details(profile)
+            self.assertFalse(details['wifi_qr_available'])
+            self.assertEqual(details['password'],'')
+        opened=launcher.wifi_profile_details(document(authentication='open',encryption='none',password=''))
+        self.assertTrue(opened['wifi_qr_available'])
+        self.assertEqual(opened['wifi_auth'],'nopass')
+
     def test_idle_tcp_connection_does_not_block_other_tls_handshakes(self):
         with tempfile.TemporaryDirectory() as directory:
             certificates=launcher.ensure_certificates(directory,[])

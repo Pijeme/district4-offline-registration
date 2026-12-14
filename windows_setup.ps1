@@ -1,5 +1,5 @@
 param(
-    [ValidateSet('Inspect','Start','Firewall','Printers','Clients')][string]$Action='Inspect',
+    [ValidateSet('Inspect','Start','Firewall','Printers','Clients','Networks')][string]$Action='Inspect',
     [int]$SecurePort=5443,
     [int]$SetupPort=5080,
     [string]$HotspotAddress='',
@@ -12,6 +12,24 @@ if ($Action -eq 'Printers') {
         $printers=@(Get-CimInstance Win32_Printer | Select-Object Name,Default,WorkOffline,PrinterStatus)
         @{ok=$true;printers=$printers} | ConvertTo-Json -Depth 5 -Compress
     } catch { @{ok=$false;error='Windows printer information is unavailable.'} | ConvertTo-Json -Compress }
+    exit
+}
+if ($Action -eq 'Networks') {
+    try {
+        # Only active physical LAN/Wi-Fi adapters; never advertise VPN or virtual interfaces.
+        $interfaces=@(foreach ($adapter in @(Get-NetAdapter -Physical | Where-Object { $_.Status -eq 'Up' })) {
+            $kind=if ([int]$adapter.NdisPhysicalMedium -eq 9 -or [int]$adapter.NdisPhysicalMedium -eq 1) { 'wifi' } else { 'lan' }
+            foreach ($address in @(Get-NetIPAddress -InterfaceIndex $adapter.ifIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue)) {
+                $parsed=[Net.IPAddress]::Parse($address.IPAddress)
+                $bytes=$parsed.GetAddressBytes()
+                $private=($bytes[0] -eq 10 -or ($bytes[0] -eq 172 -and $bytes[1] -ge 16 -and $bytes[1] -le 31) -or ($bytes[0] -eq 192 -and $bytes[1] -eq 168))
+                if ($private -and [string]$address.AddressState -eq 'Preferred') {
+                    @{IPAddress=$address.IPAddress;InterfaceAlias=$adapter.Name;InterfaceGuid=[string]$adapter.InterfaceGuid;PrefixLength=$address.PrefixLength;kind=$kind}
+                }
+            }
+        })
+        @{ok=$true;addresses=$interfaces} | ConvertTo-Json -Depth 5 -Compress
+    } catch { @{ok=$false;error='Windows could not inspect local LAN and Wi-Fi adapters.';addresses=@()} | ConvertTo-Json -Compress }
     exit
 }
 if ($Action -eq 'Firewall') {
@@ -32,6 +50,25 @@ function Await-Operation($Operation,$ResultType) {
     $task=$method.MakeGenericMethod($ResultType).Invoke($null,@($Operation))
     if (-not $task.Wait(20000)) { throw 'Windows did not finish preparing the hotspot in time.' }
     return $task.Result
+}
+function Test-PhoneFirewall($Address) {
+    $rule=Get-NetFirewallRule -DisplayName 'IOWO Offline Registration - Local Hotspot' -ErrorAction SilentlyContinue
+    if (-not $rule -or -not $Address -or [string]$rule.Enabled -ne 'True' -or [string]$rule.Action -ne 'Allow') { return $false }
+    $ruleAddresses=@($rule | Get-NetFirewallAddressFilter | Select-Object -ExpandProperty LocalAddress)
+    $rulePorts=@($rule | Get-NetFirewallPortFilter | Select-Object -ExpandProperty LocalPort)
+    $ready=($ruleAddresses -contains $Address -and $rulePorts -contains [string]$SecurePort -and $rulePorts -contains [string]$SetupPort)
+    if ($ProgramPath) {
+        $rulePrograms=@($rule | Get-NetFirewallApplicationFilter | Select-Object -ExpandProperty Program)
+        $ready=($ready -and $rulePrograms -contains $ProgramPath)
+    }
+    return $ready
+}
+if ($Action -eq 'Inspect' -and $HotspotAddress) {
+    try {
+        $present=Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -eq $HotspotAddress }
+        @{ok=[bool]$present;firewall_ready=[bool]($present -and (Test-PhoneFirewall $HotspotAddress))} | ConvertTo-Json -Compress
+    } catch { @{ok=$false;firewall_ready=$false;error='Windows could not verify the local phone firewall rule.'} | ConvertTo-Json -Compress }
+    exit
 }
 try {
     Add-Type -AssemblyName System.Runtime.WindowsRuntime
@@ -85,17 +122,7 @@ try {
         if ($addresses.Count -gt 0) { break }
         Start-Sleep -Milliseconds 500
     }
-    $firewallReady=$false
-    $rule=Get-NetFirewallRule -DisplayName 'IOWO Offline Registration - Local Hotspot' -ErrorAction SilentlyContinue
-    if ($rule -and $addresses.Count -gt 0) {
-        $ruleAddresses=@($rule | Get-NetFirewallAddressFilter | Select-Object -ExpandProperty LocalAddress)
-        $rulePorts=@($rule | Get-NetFirewallPortFilter | Select-Object -ExpandProperty LocalPort)
-        $firewallReady=($ruleAddresses -contains $addresses[0].IPAddress -and $rulePorts -contains [string]$SecurePort -and $rulePorts -contains [string]$SetupPort)
-        if ($ProgramPath) {
-            $rulePrograms=@($rule | Get-NetFirewallApplicationFilter | Select-Object -ExpandProperty Program)
-            $firewallReady=($firewallReady -and $rulePrograms -contains $ProgramPath)
-        }
-    }
+    $firewallReady=if ($addresses.Count -gt 0) { Test-PhoneFirewall $addresses[0].IPAddress } else { $false }
     # Password is returned only to the local launcher to construct its Wi-Fi QR.
     # The launcher never writes this response or password into its diagnostics log.
     $wifiPassword=if ($Action -eq 'Start') { $configuration.Passphrase } else { '' }

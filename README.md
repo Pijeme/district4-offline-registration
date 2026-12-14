@@ -25,7 +25,7 @@ Then use `Install.cmd`, or run `Run from source.cmd` to develop without building
 Microsoft WebView2 Runtime must be installed on the laptop.
 
 - **Run immediately:** open `Start IOWO Offline Registration.cmd` or
-  `dist\IOWO Offline Registration 0.2.3.exe`.
+  `dist\IOWO Offline Registration 0.2.6.exe`.
 - **Install for your Windows user:** double-click `Install.cmd`. It copies the
   executable into your user Programs folder and creates Desktop/Start Menu
   shortcuts. Administrator installation rights and a separate Python installation
@@ -40,11 +40,14 @@ Microsoft WebView2 Runtime must be installed on the laptop.
 
 This initial executable is unsigned. It does not install a Windows service or
 change Windows network settings until you run the application and use its setup
-controls. Its normal preparation attempts to start Mobile Hotspot automatically.
+controls. All Wi-Fi is the recommended first option and default preparation
+method. It uses the laptop's connected Wi-Fi without enabling Mobile Hotspot.
+After this update, a later deliberate network choice remains saved.
 
 ## First opening
 
-1. The splash checks local data and attempts to enable the laptop hotspot. It
+1. The splash checks local data and prepares the saved phone network (All Wi-Fi
+   by default). It
    finishes even when optional phone or printer preparation remains unfinished.
 2. Create/unlock the six-letter software password. Existing passwords remain valid
    during upgrade until you change them. Show/Hide controls are provided.
@@ -87,12 +90,36 @@ and is not saved in registration data, logs or backups. No website is contacted.
 
 ## Connect Android and iPhone devices
 
-The main application's **Connect phones** page displays three QR codes:
+The main application's **Connect phones** page supports **Laptop hotspot**,
+**LAN**, **All Wi-Fi**, and **Phone hotspot**, following Studio's connection choices.
+For LAN, connect the laptop by cable and phones to the router's Wi-Fi. For All
+Wi-Fi, join the same trusted router on the laptop and phones. For Phone hotspot,
+enable the phone hotspot and join it from Windows and other phones first.
+Selecting a connection method or laptop adapter immediately prepares that local
+connection and refreshes its codes. Use **Retry connection** after a failure,
+then **Allow phone connections** and **Verify firewall**. Old QR codes are hidden
+during a switch and never shown for a different selected method or address.
+The saved local connection is reused
+at later openings. A missing network does not block laptop registration. Switching
+methods never switches Windows Wi-Fi or contacts the website. The connected-device
+counter reports associations only in Laptop hotspot mode; other modes explicitly
+report that counts are unavailable.
 
-1. **Join Wi-Fi:** join the laptop's existing hotspot using its current name and password.
-2. **Phone preparation:** a local HTTP page serves only certificate instructions
-   and the laptop's public root certificate. It cannot serve attendee/admin data.
-3. **Open registration:** opens the local HTTPS welcome page.
+The main screen has two steps:
+
+1. **Join Wi-Fi:** Laptop hotspot shares the laptop hotspot. All Wi-Fi and Phone
+   hotspot share the Wi-Fi profile currently connected on the selected laptop
+   adapter, when Windows supplies a shareable personal/open-network key. The key
+   is kept only in memory for the authenticated laptop QR; it is not saved in
+   settings, logs, backups or installation files. If unavailable, join manually.
+   LAN displays manual instructions to join the router's Wi-Fi; Ethernet cannot
+   supply that Wi-Fi's credentials.
+2. **Open registration:** scan the registration QR to open the local HTTPS welcome page.
+
+Certificate preparation is under **Connection help & advanced camera setup**,
+instead of a separate required process. If camera access remains blocked, its
+optional QR opens a local HTTP page with certificate instructions and the public
+root certificate only; attendee/admin data always uses HTTPS.
 
 For iPhone/iPad, download the trust profile, install it from Settings, then enable
 full trust in Settings → General → About → Certificate Trust Settings. For Android,
@@ -101,7 +128,7 @@ settings. Compare its SHA-256 fingerprint with the laptop before trusting it.
 Only prepare volunteer devices whose operators trust the event laptop. The root
 private key stays in the laptop's per-user data folder and is never shared.
 
-The HTTPS address uses the detected hotspot IP; no internet DNS or external
+The HTTPS address uses the selected local adapter IP; no internet DNS or external
 certificate service is required. The same root certificate is reused after an
 IP change, while the server certificate is renewed for the new address. Camera
 capture still requires browser camera permission. Test actual Chrome/Safari
@@ -138,7 +165,15 @@ The website registration API was deployed to Contabo on 15 November 2026,
 commit f68d1a6. The laptop communicates with that API, never directly with
 Google Sheets or Drive.
 
-Open Admin → gear/settings → **Laptop controls** on the laptop:
+The laptop **Admin workspace** has **Download changes from website** and
+**Upload local changes to website** buttons beside Refresh. Download prepares
+and verifies a snapshot, then asks for **Confirm merge into laptop**. Upload
+prepares a local preview, then asks for **Confirm upload to website**. Opening
+the page performs no website exchange. Errors remain visible for a manual retry.
+These buttons are not available to phone admins.
+
+For authorization, conflict review and backups, open **Sync & backups**, or
+Admin → gear/settings → **Laptop controls**:
 
 1. First-time website sign-in automatically downloads the active event as described
    above. A revocable laptop token is stored; the website password is not.

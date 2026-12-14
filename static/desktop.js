@@ -2,13 +2,16 @@
   'use strict';
   const $=id=>document.getElementById(id);
   let csrf=document.querySelector('meta[name="desktop-csrf"]').content,state={},page='',stepIndex=0,requestBusy=false,initialized=false,qrVersion='',websitePending=false;
+  let networkMode='',networkSwitch=false;
+  const networkLabels={'laptop-hotspot':'Laptop hotspot',lan:'LAN',wifi:'All Wi-Fi','phone-hotspot':'Phone hotspot'};
+  const networkTips={'laptop-hotspot':'Phones join this laptop’s Wi-Fi. Use the Wi-Fi QR below after preparing the hotspot.',lan:'Connect the laptop by cable and phones to the same router’s Wi-Fi. Select the laptop LAN adapter.',wifi:'Connect the laptop and phones to the same trusted router’s Wi-Fi, then select the laptop Wi-Fi adapter.','phone-hotspot':'Turn on a phone’s hotspot, then connect Windows and the other phones to it. Select the laptop Wi-Fi adapter. Test registration on the hotspot phone as well.'};
   const steps=[
     {id:'storage',title:'Local data & server',required:true,description:'The software checks your database and starts the laptop workspace automatically. A phone connection and printer are not required.'},
     {id:'password',title:'Software password',required:true,description:'Protect this laptop workspace with exactly six letters. The same password unlocks Admin on connected phones.'},
     {id:'event',title:'Download website event',required:true,description:'Sign in once with the website event-admin password. Its active event, ID design, directory and registrations are downloaded automatically.'},
-    {id:'hotspot',title:'Activate laptop hotspot',description:'Required when phones will register delegates. Phones join this laptop Wi-Fi even when there is no internet.'},
+    {id:'hotspot',title:'Connect phones to Wi-Fi',description:'All Wi-Fi is recommended: connect the laptop and phones to the same router. LAN and hotspot options remain available. Local registration does not require internet.'},
     {id:'firewall',title:'Allow phone connections',description:'Windows must allow local phones to reach the registration server. Configure the rule, approve the Windows prompt, then verify.'},
-    {id:'phone',title:'Prepare & test a phone',description:'Join the hotspot, trust the laptop certificate, and allow camera access. Try registration and a photo on one phone before preparing the others.'},
+    {id:'phone',title:'Prepare & test a phone',description:'Join the selected network, open registration, and allow camera access. Try registration and a photo on one phone. Connection help includes advanced certificate setup if needed.'},
     {id:'backup',title:'Prepare backups',description:'Choose a backup folder, preferably on a separate drive, and create a backup. Use Diagnostics to select a verified backup for restoration.'},
     {id:'printer',title:'Connect printer',description:'Optional until printing is needed. Connect the Epson L1300, install its driver, and test your existing 100 × 148 mm printing settings.'},
     {id:'sync',title:'Website synchronization',description:'Optional for local registration. Before exchanging records, deploy the website integration and authorize this laptop. Downloads and uploads run only when you choose them.'}
@@ -57,9 +60,9 @@
       case 'storage':actions.append(action('Recheck local preparation','retry'));break;
       case 'password':detail.append(el('p',state.password_ready?'Your six-letter password is configured.':'Your existing password still works. Choose a six-letter password to finish this upgrade.'));actions.append(button('Set / change password',()=>showPage('password')));break;
       case 'event':if(state.website_cached){const box=el('div','', 'event-summary');box.append(el('strong',state.event.name),el('span',`${state.event.start_date} to ${state.event.end_date}`));detail.append(box);}else detail.append(el('p','Website sign-in and the first event download are required. Existing offline records are preserved.'));actions.append(button('Sign in & download website event',()=>showPage('website')));break;
-      case 'hotspot':detail.append(el('p',state.hotspot_ready?'Hotspot ready: '+state.ssid:'Hotspot is not ready. You may skip for laptop-only use.'));actions.append(action('Activate / retry hotspot','hotspot'),action('Windows hotspot settings','hotspot-settings'));break;
-      case 'firewall':detail.append(el('p',state.firewall_ready?'The local phone firewall rule is verified.':'Activate the hotspot first, then configure phone access.'));actions.append(action('Configure firewall','firewall'),action('Verify firewall','verify-firewall'));break;
-      case 'phone':actions.append(button('Show connection QR codes',()=>showPage('phones')));detail.append(el('p','Continue after you have tested the connection and camera on a phone.'));break;
+      case 'hotspot':detail.append(el('p',state.hotspot_ready?'Local network ready: '+state.ssid:'Phone connection is not ready. You may skip for laptop-only use.'));actions.append(button('Choose phone connection',()=>showPage('phones')),action('Retry saved connection','hotspot'));break;
+      case 'firewall':detail.append(el('p',state.firewall_ready?'The local phone firewall rule is verified.':'Prepare the selected network first, then configure phone access.'));actions.append(action('Configure firewall','firewall'),action('Verify firewall','verify-firewall'));break;
+      case 'phone':actions.append(button('Show connection QR codes',()=>showPage('phones')));detail.append(el('p','Continue after you have tested the connection and camera on a phone. Advanced certificate setup is available in connection help if needed.'));break;
       case 'backup':actions.append(action('Choose backup folder…','backup-folder'),action('Create a backup now','backup'));break;
       case 'printer':detail.append(el('p',state.printer_ready?'Epson L1300 detected. Test its paper settings before live printing.':'Printer can be connected later. Registration is available without it.'));actions.append(action('Check printer','printer'),button('Open Admin for a manual print test',()=>showPage('admin')));break;
       case 'sync':detail.append(el('p',state.website_authorized?'This laptop has a saved website authorization. All exchange remains manual.':'Website authorization is not configured. Local registration does not require it.'));actions.append(button('Open manual synchronization',()=>showPage('sync')));break;
@@ -73,9 +76,35 @@
   function goNext(start){const next=firstIncomplete(start);if(next<0){perform(finishSetup);return;}stepIndex=next;if(steps[next].id==='event'&&!state.website_cached)showPage('website');else renderStep();}
   async function advance(status){const index=stepIndex;await perform(async()=>{await post('step',{step:steps[index].id,status});await refresh();const next=firstIncomplete(index+1);if(next<0)await finishSetup();else{stepIndex=next;if(steps[next].id==='event'&&!state.website_cached)showPage('website');else renderStep();}});}
   function renderPhones(){
-    $('phoneUnavailable').hidden=state.phone_ready;$('phoneCodes').hidden=!state.phone_ready;
-    if(state.phone_ready){const version=state.phone_url+state.fingerprint+state.ssid;if(version!==qrVersion){document.querySelectorAll('[data-qr]').forEach(node=>node.src='/_desktop/qr/'+node.dataset.qr+'?v='+Date.now());qrVersion=version;}}
-    $('wifiName').textContent=state.ssid||'';$('fingerprint').textContent=state.fingerprint||'Prepare the hotspot to generate the laptop certificate.';
+    if(!networkMode)networkMode=state.network_mode||'wifi';
+    const laptop=networkMode==='laptop-hotspot',activeMode=state.network_mode||'wifi';
+    const switching=networkSwitch||state.busy;
+    document.querySelectorAll('[data-network-mode]').forEach(node=>{node.classList.toggle('primary',node.dataset.networkMode===networkMode);node.setAttribute('aria-pressed',String(node.dataset.networkMode===networkMode));node.disabled=switching;});
+    $('networkAdvice').textContent=networkTips[networkMode];$('adapterControls').hidden=laptop;
+    const select=$('networkAdapter'),previous=select.value,interfaces=(state.network_interfaces||[]).filter(item=>item.kind===(networkMode==='lan'?'lan':'wifi'));
+    const signature=JSON.stringify(interfaces);
+    if(select.dataset.signature!==signature){select.replaceChildren(...interfaces.map(item=>new Option(item.InterfaceAlias+' · '+item.IPAddress,item.IPAddress)));select.dataset.signature=signature;if(interfaces.some(item=>item.IPAddress===previous))select.value=previous;else if(interfaces.some(item=>item.IPAddress===state.local_address))select.value=state.local_address;}
+    if(activeMode===networkMode&&select.dataset.revision!==state.network_revision&&interfaces.some(item=>item.IPAddress===state.local_address)){select.value=state.local_address;select.dataset.revision=state.network_revision;}
+    select.disabled=switching;$('connectNetwork').disabled=switching;
+    $('phonesPage').querySelectorAll('[data-action]').forEach(node=>node.disabled=switching);
+    const matching=activeMode===networkMode&&(laptop||select.value===state.local_address),showCodes=state.phone_ready&&matching&&!switching;
+    $('networkStatus').textContent=switching?'Preparing '+networkLabels[networkMode]+' connection…':showCodes?`${networkLabels[activeMode]} · ${state.local_address} · ${state.firewall_ready?'Firewall verified':'Allow phone connections, then verify firewall'}`:state.error||'No registration codes for '+networkLabels[networkMode]+'. Check the laptop connection and retry.';
+    $('phoneUnavailable').hidden=showCodes||switching;$('phoneCodes').hidden=!showCodes;
+    const activeLaptop=activeMode==='laptop-hotspot',hasWifi=showCodes&&state.wifi_qr_available;
+    $('wifiCode').hidden=!hasWifi;$('joinNetworkHelp').hidden=hasWifi;
+    $('joinNetworkTitle').textContent=activeLaptop?'1 · Join laptop hotspot':activeMode==='lan'?'1 · Join the router’s Wi-Fi':'1 · Join the laptop’s current Wi-Fi';
+    $('joinNetworkHelp').textContent=networkTips[activeMode]+(activeMode==='lan'?' Ethernet does not provide a Wi-Fi password; join the router’s Wi-Fi manually.':' Join this Wi-Fi manually; Windows has not supplied a shareable Wi-Fi password.');
+    if(showCodes){const version=state.phone_url+state.fingerprint+state.ssid+activeMode+state.network_revision;if(version!==qrVersion){const query=new URLSearchParams({mode:activeMode,address:state.local_address,revision:state.network_revision||''});document.querySelectorAll('[data-qr]').forEach(node=>{if(node.dataset.qr==='wifi'&&!hasWifi)node.removeAttribute('src');else node.src='/_desktop/qr/'+node.dataset.qr+'?'+query;});qrVersion=version;}}
+    else{document.querySelectorAll('[data-qr]').forEach(node=>node.removeAttribute('src'));qrVersion='';}
+    document.querySelector('.trust-qr').hidden=!showCodes;
+    $('registrationAddress').textContent=showCodes?state.phone_url:'';$('setupAddress').textContent=showCodes?state.setup_url:'';
+    $('wifiName').textContent=showCodes?(state.ssid||state.adapter_name||''):'';$('fingerprint').textContent=showCodes?state.fingerprint||'':'Prepare the selected connection to show its certificate.';
+  }
+  async function prepareNetwork(mode,address=''){
+    if(requestBusy||state.busy||networkSwitch)return;
+    networkMode=mode;networkSwitch=true;renderPhones();
+    await perform(()=>post('network',{mode,address}));
+    networkSwitch=false;renderPhones();
   }
   function renderDiagnostics(){const list=$('diagnosticList');list.replaceChildren();for(const check of state.checks||[]){const card=el('article','', 'check-card');card.append(el('h2',(check.ok?'✓ ':'Needs attention · ')+check.check),el('p',check.detail));list.append(card);}if(state.error){const card=el('article','', 'check-card');card.append(el('h2','Preparation needs attention'),el('p',state.error));list.append(card);}$('dataFolder').textContent='Data folder: '+state.data_folder;}
   function renderConnectedDevices(){
@@ -125,6 +154,9 @@
   $('websiteForm').addEventListener('submit',event=>{event.preventDefault();perform(async()=>{await post('website',{website_url:$('websiteAddress').value,website_password:$('websitePassword').value});$('websitePassword').value='';websitePending=true;message('Downloading the website active event. Keep the software open.');});});
   $('lockSoftware').addEventListener('click',async()=>{try{await post('lock');location.reload();}catch(error){message(error.message,true);}});
   $('connectedDevicesButton').addEventListener('click',()=>{renderConnectedDevices();$('connectedDevicesDialog').showModal();});
+  document.querySelectorAll('[data-network-mode]').forEach(node=>node.addEventListener('click',()=>prepareNetwork(node.dataset.networkMode)));
+  $('networkAdapter').addEventListener('change',()=>prepareNetwork(networkMode,$('networkAdapter').value));
+  $('connectNetwork').addEventListener('click',()=>prepareNetwork(networkMode,$('networkAdapter').value));
   $('stepBack').addEventListener('click',()=>{for(let index=stepIndex-1;index>=0;index--){if(completed(steps[index])!=='done'){stepIndex=index;renderStep();break;}}});$('stepContinue').addEventListener('click',()=>advance('done'));$('stepSkip').addEventListener('click',()=>advance('skipped'));
   $('startupRetry').addEventListener('click',()=>perform(()=>post('retry')));
   $('adminFrame').addEventListener('load',()=>{try{const frame=$('adminFrame');if(frame.contentWindow.location.pathname.startsWith('/_desktop/')){location.reload();return;}frame.dataset.path=frame.contentWindow.location.pathname+frame.contentWindow.location.search;frame.contentDocument.addEventListener('click',event=>{const link=event.target.closest('a[target="_blank"]');if(link&&new URL(link.href).origin===location.origin){event.preventDefault();frame.contentWindow.location.href=link.href;}});}catch(_){}});

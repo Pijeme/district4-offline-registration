@@ -16,6 +16,6 @@ analysis=Analysis(
 )
 pyz=PYZ(analysis.pure)
 exe=EXE(pyz,analysis.scripts,analysis.binaries,analysis.datas,[],
-        name='IOWO Offline Registration 0.2.3',debug=False,bootloader_ignore_signals=False,
+        name='IOWO Offline Registration 0.2.6',debug=False,bootloader_ignore_signals=False,
         strip=False,upx=False,console=False,disable_windowed_traceback=False,
         icon=str(root/'static/img/logo.png'))

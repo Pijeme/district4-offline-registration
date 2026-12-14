@@ -1,4 +1,52 @@
-# Validation — 15 November 2026
+# Validation — 14 December 2026
+
+## Version 0.2.6
+
+- All Wi-Fi priority is verified using temporary data: an earlier hotspot default
+  upgrades to the Wi-Fi adapter without starting Mobile Hotspot, and subsequent
+  deliberate hotspot choices remain saved. The main connection control lists
+  All Wi-Fi first and marks it Recommended.
+- All 45 isolated tests and the source WebView2 walkthrough pass.
+- The packaged walkthrough also passes; installed version 0.2.6 and both Desktop
+  and Start Menu shortcuts were verified against the tested build.
+
+## Version 0.2.5
+
+- All 44 isolated tests pass. Added checks cover current Wi-Fi profile QR payloads,
+  personal/open/encrypted/enterprise profile handling, credential exclusion from
+  settings/state responses, rejection of late QR requests and locked QR access.
+- Embedded mode tests now apply the actual local preparation path using simulated
+  adapters/listeners, verify automatic QR updates for mode/adapter changes, and
+  check that stale codes stay hidden during and after a failed network switch.
+- The rebuilt 0.2.5 executable passes that WebView2 walkthrough and local HTTPS/ID
+  self-tests. Its launcher and modified assets match the final source; package
+  inspection excludes live records, private keys and runtime settings.
+- Read-only native WLAN verification on this laptop finds its connected profile
+  and a shareable join QR for the current Wi-Fi adapter at 192.168.1.12. No Wi-Fi
+  password was printed or saved by this check. Physical phone camera/connectivity
+  checks still require the actual devices.
+
+## Version 0.2.4
+
+- All 42 isolated tests pass, including registration ownership, concurrent
+  numbering, image integrity, manual transfer retries, conflicts and recovery.
+- New local-network checks cover selected Wi-Fi/LAN/phone-hotspot bindings,
+  rejection of missing or mismatched adapters before stopping existing listeners,
+  continued laptop startup with a missing saved adapter, and unavailable device
+  counts on networks Windows Mobile Hotspot does not manage.
+- Real WebView2 source walkthrough passes: two main phone connection steps,
+  advanced certificate help, wireless adapter selection, mode switching, desktop
+  upload preview without website access, and a simulated failed manual download.
+- Read-only inspection of this laptop detects the active physical Wi-Fi adapter.
+- The rebuilt 0.2.4 executable passes the same WebView2 walkthrough plus local
+  HTTPS, QR and 1000 × 1500 ID-rendering self-tests. Bundled launcher and all
+  modified screen assets match the final source. Package inspection finds no
+  live database, runtime settings, private key or phone trust profile.
+- Tests use temporary records and simulated website/network changes. No live
+  attendee data was used. Real phone browser/camera and router-isolation checks
+  remain physical-device checks.
+
+## Earlier validation — 15 November 2026
 
 ## Passed
 

@@ -1,6 +1,6 @@
 # Agreed implementation
 
-Version 0.2.3 embeds the existing Flask registration/admin screens in a WebView2
+Version 0.2.6 embeds the existing Flask registration/admin screens in a WebView2
 Windows application. The laptop does not open an external browser. Only phones
 use browser access. The former Tk interface remains for historical preview checks.
 
@@ -19,8 +19,8 @@ transport flags are separated. TLS handshakes occur in bounded worker threads,
 so a speculative TCP connection cannot block the listener's accept loop.
 
 On every launch: show the supplied splash artwork with real animated progress;
-check storage/event/assets, attempt Windows Mobile Hotspot startup without
-restarting a hotspot already in use, detect its real address, prepare local HTTPS,
+check storage/event/assets, prepare All Wi-Fi or the later saved local network,
+detect its real address, prepare local HTTPS,
 start the local server and prepare Wi-Fi/page QR codes. Printing failures do not
 block registration. No startup operation contacts the website.
 
@@ -49,6 +49,32 @@ Implemented: embedded startup/workspace, certificates, recovery, 39 isolated tes
 browser verification, standalone Windows packaging and deployment documentation.
 See VALIDATION.md for the checks completed and the remaining physical equipment /
 production deployment checks. The website API is deployed; actual user-authorized pairing and physical device checks remain.
+
+Version 0.2.4 reduces Connect phones to Join network / Open registration, with
+certificate preparation available in advanced help. The local listener can use
+the laptop hotspot, physical LAN, shared Wi-Fi, or a phone hotspot; adapter choices
+are verified against current Windows addresses before binding. Firewall checks
+are scoped to that selected address. Shared network modes never enable Windows
+Mobile Hotspot, and a missing saved adapter never blocks laptop startup.
+Desktop-only Admin buttons reuse the existing transfer forms and preview/
+confirmation endpoints. Loading Admin does not contact the website. Automated
+coverage now includes 42 isolated tests and the embedded transfer/mode checks.
+
+Version 0.2.5 applies a phone network selection immediately, including adapter
+changes. Codes are hidden while switching, after a failed mismatched selection,
+and for a different selected address. QR requests carry the connection mode,
+address and a per-preparation revision; late requests for previous connections
+are rejected. Native WLAN reads the selected adapter's connected profile without
+plaintext export files. Personal/open Wi-Fi join codes are available when Windows
+permits sharing; enterprise/encrypted/unavailable keys show manual instructions.
+Passwords remain in memory and never enter state responses or runtime settings.
+LAN always uses its selected Ethernet address and never a laptop-hotspot join QR.
+
+Version 0.2.6 places All Wi-Fi first and marks it Recommended. The first opening
+after this update prefers All Wi-Fi over the earlier saved hotspot default,
+without reusing that hotspot's address. Subsequent deliberate mode selections
+remain saved. Missing Wi-Fi stays optional for laptop use and never enables a
+hotspot as a fallback. Website exchange remains manual.
 
 The header device counter reads Windows GetTetheringClients in a bounded background
 check. It counts actual hotspot associations and shows Windows-provided hostnames

@@ -242,9 +242,65 @@ def qr_picture(text,size=220):
     return picture.resize((size,size),Image.Resampling.NEAREST)
 
 
-def wifi_payload(ssid,password):
+def wifi_payload(ssid,password,authentication='WPA',hidden=False):
     escape=lambda value: ''.join('\\'+character if character in '\\;,:"' else character for character in value)
-    return 'WIFI:T:WPA;S:'+escape(ssid)+';P:'+escape(password)+';;'
+    if authentication not in ('WPA','WEP','nopass'):raise ValueError('Unsupported Wi-Fi authentication.')
+    return 'WIFI:T:'+authentication+';S:'+escape(ssid)+';P:'+escape(password)+(';'+'H:true' if hidden else '')+';;'
+
+
+def wifi_profile_details(document):
+    """Return shareable credentials only for a current personal/open WLAN profile."""
+    import xml.etree.ElementTree as ET
+    root=ET.fromstring(document)
+    namespace={'w':'http://www.microsoft.com/networking/WLAN/profile/v1'}
+    value=lambda path:root.findtext(path,default='',namespaces=namespace)
+    ssid=value('w:SSIDConfig/w:SSID/w:name')
+    security='w:MSM/w:security/'
+    auth=value(security+'w:authEncryption/w:authentication')
+    encryption=value(security+'w:authEncryption/w:encryption')
+    password=value(security+'w:sharedKey/w:keyMaterial')
+    protected=value(security+'w:sharedKey/w:protected')
+    personal=auth in ('WPAPSK','WPA2PSK','WPA3SAE','WPA3SAEEXT')
+    open_network=auth=='open' and encryption=='none'
+    wep=auth in ('open','shared') and encryption=='WEP'
+    shareable=bool(ssid and (open_network or ((personal or wep) and password and protected=='false')))
+    return dict(ssid=ssid,password=password if shareable else '',wifi_qr_available=shareable,
+                wifi_auth='nopass' if open_network else 'WEP' if wep else 'WPA',
+                wifi_hidden=value('w:SSIDConfig/w:nonBroadcast')=='true')
+
+
+def current_wifi_details(interface_guid):
+    """Read the selected adapter's *connected* WLAN profile into memory only.
+
+    Native WLAN avoids localized netsh output and plaintext export files. Windows
+    may deny profile/key access; callers then show manual network instructions.
+    https://learn.microsoft.com/windows/win32/api/wlanapi/nf-wlanapi-wlangetprofile
+    """
+    if os.name!='nt' or not interface_guid:return {}
+    from ctypes import wintypes as wt
+    handle=wt.HANDLE();connection=ctypes.c_void_p();profile=ctypes.c_void_p()
+    api=ctypes.WinDLL('wlanapi')
+    api.WlanOpenHandle.argtypes=[wt.DWORD,ctypes.c_void_p,ctypes.POINTER(wt.DWORD),ctypes.POINTER(wt.HANDLE)]
+    api.WlanQueryInterface.argtypes=[wt.HANDLE,ctypes.c_void_p,wt.DWORD,ctypes.c_void_p,ctypes.POINTER(wt.DWORD),ctypes.POINTER(ctypes.c_void_p),ctypes.POINTER(wt.DWORD)]
+    api.WlanGetProfile.argtypes=[wt.HANDLE,ctypes.c_void_p,wt.LPCWSTR,ctypes.c_void_p,ctypes.POINTER(ctypes.c_void_p),ctypes.POINTER(wt.DWORD),ctypes.POINTER(wt.DWORD)]
+    api.WlanFreeMemory.argtypes=[ctypes.c_void_p]
+    api.WlanCloseHandle.argtypes=[wt.HANDLE,ctypes.c_void_p]
+    try:
+        guid=ctypes.create_string_buffer(uuid.UUID(str(interface_guid).strip('{}')).bytes_le)
+        version=wt.DWORD();size=wt.DWORD();opcode=wt.DWORD();flags=wt.DWORD(4);access=wt.DWORD()
+        if api.WlanOpenHandle(2,None,ctypes.byref(version),ctypes.byref(handle)):return {}
+        if api.WlanQueryInterface(handle,guid,7,None,ctypes.byref(size),ctypes.byref(connection),ctypes.byref(opcode)):return {}
+        # WLAN_CONNECTION_ATTRIBUTES begins with two DWORD enums and WCHAR[256].
+        if size.value<520:return {}
+        profile_name=ctypes.wstring_at(connection.value+8,256).split('\0',1)[0]
+        if not profile_name:return {}
+        if api.WlanGetProfile(handle,guid,profile_name,None,ctypes.byref(profile),ctypes.byref(flags),ctypes.byref(access)):return {}
+        return wifi_profile_details(ctypes.wstring_at(profile))
+    except Exception:return {}
+    finally:
+        if connection.value:api.WlanFreeMemory(connection)
+        if profile.value:api.WlanFreeMemory(profile)
+        if handle.value:api.WlanCloseHandle(handle,None)
 
 
 def setup_items(result):
@@ -742,6 +798,7 @@ class DesktopHost:
         self.window=None
         self.servers={}
         self.network={}
+        self.network_interfaces=[]
         self.certificates=None
         self.lock_handle=None
         self.storage_ready=False
@@ -811,6 +868,11 @@ class DesktopHost:
 
     def refresh_clients(self):
         """Use hotspot associations, never browser sessions or registration counts."""
+        if self.preferred_phone_network()!='laptop-hotspot':
+            with self.guard:
+                self.connected_devices=dict(available=False,count=None,devices=[],checked_at=self.core.utc_now_iso(),
+                    message='Device counts are available for the laptop hotspot. Shared Wi-Fi and phone hotspot devices are managed by their router or phone.')
+            return
         info=windows_info('Clients')
         result=dict(available=bool(info.get('ok')),count=None,devices=[],
                     message=info.get('error') or 'Windows device information is unavailable.',
@@ -899,18 +961,65 @@ class DesktopHost:
         self.mark_step('storage','done')
         if core.load_settings().get('admin_password_policy')=='six-letters-v1':self.mark_step('password','done')
         self.emit(25,'Local workspace ready','Local data',True,str(count)+' completed registrations preserved.')
-        # Hotspot preparation is automatic. Failure is optional for laptop use;
-        # it cannot prevent the embedded Admin from opening.
-        self.prepare_phones()
+        # Prepare only the saved local network. A missing adapter must never
+        # prevent laptop use, or trigger website exchange or network switching.
+        try:self.prepare_phones()
+        except Exception as exc:
+            self.emit(95,'Laptop ready; phone setup can be completed later.','Phone connection',False,str(exc))
         self.emit(100,'Checks complete. Continue inside the application.')
 
-    def prepare_phones(self):
+    def inspect_networks(self):
+        info=windows_info('Networks')
+        if not info.get('ok'):raise ValueError(info.get('error') or 'Local networks are unavailable.')
+        self.network_interfaces=[item for item in info.get('addresses',[]) if item.get('kind') in ('lan','wifi')
+                                 and self.local_phone_address(item.get('IPAddress',''))]
+        return self.network_interfaces
+
+    @staticmethod
+    def local_phone_address(value):
+        try:
+            address=ipaddress.ip_address(value)
+            return address.version==4 and address.is_private and not (address.is_loopback or address.is_link_local or address.is_unspecified or address.is_multicast)
+        except ValueError:return False
+
+    def preferred_phone_network(self, settings=None):
+        settings=self.core.load_settings() if settings is None else settings
+        # Upgrade the earlier hotspot default once. Later deliberate choices
+        # remain saved, including when the administrator chooses a hotspot.
+        if settings.get('phone_network_priority')!='wifi-first-v1':return 'wifi'
+        return settings.get('phone_network_mode','wifi')
+
+    def prepare_phones(self, mode=None, address=None):
         core=self.core
-        port=int(core.load_settings().get('port',5443))
-        self.emit(35,'Preparing the laptop hotspot…')
-        network=windows_info('Start',SecurePort=port,ProgramPath=str(Path(sys.executable).resolve()))
-        addresses=[item['IPAddress'] for item in network.get('addresses',[]) if ipaddress.ip_address(item['IPAddress']).version==4
-                   and ipaddress.ip_address(item['IPAddress']).is_private and item['IPAddress']!='127.0.0.1']
+        settings=core.load_settings()
+        explicit_mode=mode is not None
+        mode=mode or self.preferred_phone_network(settings)
+        if mode not in ('laptop-hotspot','lan','wifi','phone-hotspot'):raise ValueError('Choose a supported phone connection method.')
+        port=int(settings.get('port',5443))
+        self.emit(35,'Preparing the phone connection…')
+        if mode=='laptop-hotspot':
+            network=windows_info('Start',SecurePort=port,ProgramPath=str(Path(sys.executable).resolve()))
+        else:
+            interfaces=self.inspect_networks()
+            kind='lan' if mode=='lan' else 'wifi'
+            candidates=[item for item in interfaces if item['kind']==kind]
+            selected=address or (settings.get('phone_network_address','') if not explicit_mode and settings.get('phone_network_priority')=='wifi-first-v1' else '')
+            chosen=next((item for item in candidates if item['IPAddress']==selected),None) if selected else next(iter(candidates),None)
+            if not chosen:raise ValueError('Connect Windows to the intended network, check adapters, then select its current laptop address.')
+            # Check the existing address-scoped firewall rule without starting a hotspot.
+            info=windows_info('Inspect',SecurePort=port,ProgramPath=str(Path(sys.executable).resolve()),HotspotAddress=chosen['IPAddress'])
+            wifi=current_wifi_details(chosen.get('InterfaceGuid','')) if kind=='wifi' else {}
+            network=dict(ok=True,addresses=[chosen],ssid=wifi.get('ssid') or '',adapter_name=chosen['InterfaceAlias'],
+                         firewall_ready=bool(info.get('firewall_ready')),**{key:value for key,value in wifi.items() if key!='ssid'})
+        addresses=[item['IPAddress'] for item in network.get('addresses',[]) if self.local_phone_address(item.get('IPAddress',''))]
+        with core._settings_lock:
+            settings=core.load_settings();settings['phone_network_mode']=mode
+            settings['phone_network_priority']='wifi-first-v1'
+            settings['phone_network_address']=addresses[0] if addresses and mode!='laptop-hotspot' else ''
+            core.save_settings(settings)
+        network['mode']=mode
+        network['revision']=uuid.uuid4().hex
+        if mode=='laptop-hotspot':network['wifi_qr_available']=bool(network.get('ssid') and network.get('password'))
         self.network=network
         self.state.update(hotspot_ready=bool(network.get('ok') and addresses),phone_ready=False,
                           firewall_ready=bool(network.get('firewall_ready')),phone_url='',setup_url='',
@@ -922,7 +1031,7 @@ class DesktopHost:
             self.emit(95,'Laptop ready; phone setup can be completed later.','Hotspot',False,
                       network.get('error') or 'Enable Mobile hotspot, then activate this step again.')
             return
-        self.emit(55,'Hotspot is running','Hotspot',True,'Running at '+addresses[0])
+        self.emit(55,'Local network is ready','Hotspot',True,mode+' at '+addresses[0])
         self.mark_step('hotspot','done')
         if self.state['firewall_ready']:self.mark_step('firewall','done')
         self.certificates=ensure_certificates(core.data_path(),addresses)
@@ -953,6 +1062,9 @@ class DesktopHost:
         result.update(password_configured=bool(settings.get('admin_password_hash')),
                       password_ready=settings.get('admin_password_policy')=='six-letters-v1',
                       setup=settings.get('desktop_setup',{}),ssid=self.network.get('ssid',''),
+                      network_mode=self.preferred_phone_network(settings),network_interfaces=self.network_interfaces,
+                      network_revision=self.network.get('revision',''),wifi_qr_available=bool(self.network.get('wifi_qr_available')),
+                      adapter_name=self.network.get('adapter_name',''),
                       website_authorized=bool(settings.get('website_token')),
                       website_url=settings.get('website_url',''),website_event_key=settings.get('website_event_key',''),
                       wizard_finished=bool(settings.get('desktop_wizard_finished')),
@@ -1100,15 +1212,19 @@ class DesktopHost:
                 if not self.launch_task(self.prepare if action=='retry' else self.prepare_phones):raise ValueError('A preparation check is still running.')
             elif action=='hotspot-settings':
                 os.startfile('ms-settings:network-mobilehotspot')
+            elif action=='wifi-settings':
+                os.startfile('ms-settings:network-wifi')
+            elif action=='network-inspect':
+                if not self.launch_task(self.inspect_networks):raise ValueError('Wait for the current check to finish.')
             elif action=='firewall':
-                if not self.state.get('hotspot_ready'):raise ValueError('Activate the hotspot first.')
+                if not self.state.get('hotspot_ready'):raise ValueError('Prepare the phone connection first.')
                 arguments=subprocess.list2cmdline(['-NoProfile','-ExecutionPolicy','Bypass','-File',str(ROOT/'windows_setup.ps1'),'-Action','Firewall',
                     '-HotspotAddress',self.state['local_address'],'-SecurePort',str(self.state['port']),'-ProgramPath',str(Path(sys.executable).resolve())])
                 code=ctypes.windll.shell32.ShellExecuteW(None,'runas','powershell.exe',arguments,None,0)
                 if code<=32:raise ValueError('Windows did not approve firewall setup. You can retry.')
             elif action=='verify-firewall':
                 def verify():
-                    info=windows_info('Inspect',SecurePort=int(self.core.load_settings().get('port',5443)),ProgramPath=str(Path(sys.executable).resolve()))
+                    info=windows_info('Inspect',SecurePort=int(self.core.load_settings().get('port',5443)),ProgramPath=str(Path(sys.executable).resolve()),HotspotAddress=self.state.get('local_address',''))
                     self.state['firewall_ready']=bool(info.get('firewall_ready'))
                     if not self.state['firewall_ready']:raise ValueError('The firewall rule is not ready. Configure it, approve the Windows prompt, then verify again.')
                     self.mark_step('firewall','done')
@@ -1148,10 +1264,22 @@ class DesktopHost:
             else:abort(404)
             return jsonify(ok=True)
 
+        @application.post('/_desktop/network')
+        def phone_network():
+            data=request.get_json(silent=True) or {}
+            mode=data.get('mode');address=data.get('address','')
+            if mode not in ('laptop-hotspot','lan','wifi','phone-hotspot'):raise ValueError('Choose a supported phone connection method.')
+            if address and not self.local_phone_address(address):raise ValueError('Select a current laptop adapter address.')
+            if not self.launch_task(lambda:self.prepare_phones(mode,address)):raise ValueError('Wait for the current check to finish.')
+            return jsonify(ok=True)
+
         @application.get('/_desktop/qr/<kind>')
         def qr(kind):
-            if not self.state.get('phone_ready'):abort(404)
-            payload={'wifi':wifi_payload(self.network.get('ssid',''),self.network.get('password','')),
+            if self.busy or not self.state.get('phone_ready'):abort(404)
+            # Reject late image requests issued for an earlier connection.
+            for argument,current in [('mode',self.network.get('mode','laptop-hotspot')),('address',self.state.get('local_address','')),('revision',self.network.get('revision',''))]:
+                if argument in request.args and request.args[argument]!=current:abort(404)
+            payload={'wifi':wifi_payload(self.network.get('ssid',''),self.network.get('password',''),self.network.get('wifi_auth','WPA'),self.network.get('wifi_hidden',False)) if self.network.get('wifi_qr_available') else '',
                      'trust':self.state.get('setup_url',''),'registration':self.state.get('phone_url','')}.get(kind)
             if not payload:abort(404)
             buffer=io.BytesIO();qr_picture(payload,240).save(buffer,'PNG');buffer.seek(0)
@@ -1196,6 +1324,13 @@ def desktop_smoke_test(host,report):
     window=host.window
     original_browser=webbrowser.open
     original_setup=host.core.setup_website_event
+    original_request=host.core.website_request
+    original_inspect=host.inspect_networks
+    original_prepare=host.prepare_phones
+    manual_requests=[]
+    def offline_website(*args,**kwargs):
+        manual_requests.append(args)
+        raise ValueError('Simulated website unavailable; retry manually.')
     def forbidden(*args,**kwargs):
         result['external_browser_calls']+=1
         raise AssertionError('External browser launch is forbidden')
@@ -1235,6 +1370,29 @@ def desktop_smoke_test(host,report):
         host.mark_step('storage','done');host.mark_step('password','done')
         host.state.update(server_ready=True,progress=100,message='Temporary embedded interface test')
         host.core.setup_website_event=fake_website;webbrowser.open=forbidden
+        host.core.website_request=offline_website
+        def fake_networks():
+            host.network_interfaces=[dict(IPAddress='192.168.1.20',InterfaceAlias='Test Wi-Fi',InterfaceGuid='test-wifi',kind='wifi'),
+                                     dict(IPAddress='192.168.50.20',InterfaceAlias='Other Wi-Fi',InterfaceGuid='other-wifi',kind='wifi'),
+                                     dict(IPAddress='10.0.0.20',InterfaceAlias='Test Ethernet',kind='lan')]
+            return host.network_interfaces
+        host.inspect_networks=fake_networks
+        failed_modes=set()
+        def fake_prepare(mode=None,address=None):
+            time.sleep(.3)  # Keep the in-progress screen observable.
+            if mode in failed_modes:raise ValueError('Test: no adapter for this connection.')
+            class TestServer:
+                def stop(self):pass
+            names=('windows_info','current_wifi_details','start_server','local_health')
+            originals={name:globals()[name] for name in names}
+            try:
+                globals()['windows_info']=lambda action,**options:dict(ok=True,ssid='Test laptop hotspot',password='test-only-password',addresses=[dict(IPAddress='192.168.137.1')],firewall_ready=True) if action=='Start' else dict(ok=True,firewall_ready=True)
+                globals()['current_wifi_details']=lambda guid:dict(ssid='Test phone hotspot' if mode=='phone-hotspot' else 'Test router Wi-Fi',password='test-only-key',wifi_qr_available=True,wifi_auth='WPA',wifi_hidden=False)
+                globals()['start_server']=lambda *args,**kwargs:TestServer()
+                globals()['local_health']=lambda *args,**kwargs:dict(application='IOWO Offline Registration')
+                return original_prepare(mode,address)
+            finally:globals().update(originals)
+        host.prepare_phones=fake_prepare
         wait_for("!document.getElementById('login').hidden")
         action("document.getElementById('loginPassword').value='Abcdef';document.querySelector('[data-show=loginPassword]').click()","document.getElementById('loginPassword').type==='text'")
         result['show_password_control']=True
@@ -1251,7 +1409,8 @@ def desktop_smoke_test(host,report):
         wait_for("document.getElementById('connectedDevicesCount').textContent==='0 devices connected' && document.querySelectorAll('#connectedDevicesList li').length===0")
         result['disconnected_device_removed']=True
         window.evaluate_js("document.getElementById('connectedDevicesDialog').close()")
-        action("document.getElementById('websiteAddress').value='https://website.test';document.getElementById('websitePassword').value='website-test';document.getElementById('websiteForm').requestSubmit()","!document.getElementById('setupPage').hidden && document.getElementById('stepTitle').textContent==='Activate laptop hotspot'")
+        action("document.getElementById('websiteAddress').value='https://website.test';document.getElementById('websitePassword').value='website-test';document.getElementById('websiteForm').requestSubmit()","!document.getElementById('setupPage').hidden && document.getElementById('stepTitle').textContent==='Connect phones to Wi-Fi'")
+        result['all_wifi_first_priority']=window.evaluate_js("document.querySelector('[data-network-mode]').dataset.networkMode==='wifi'") and host.preferred_phone_network()=='wifi'
         result['automatic_active_event_download']=True
         result['completed_steps_disabled']=window.evaluate_js("[...document.querySelectorAll('#stepList button')].slice(0,3).every(button=>button.disabled)")
         action("document.getElementById('stepSkip').click()","document.getElementById('stepTitle').textContent==='Allow phone connections'")
@@ -1284,16 +1443,46 @@ def desktop_smoke_test(host,report):
         result['event_controls_removed']=window.evaluate_js("!document.getElementById('adminFrame').contentDocument.querySelector('#eventCreateButton,#eventEditButton,#eventAdminSelect,#eventConfigForm')")
         action("document.getElementById('adminFrame').contentDocument.getElementById('eventSettingsButton').click()","document.getElementById('adminFrame').contentDocument.getElementById('eventSettingsDialog').open")
         result['existing_admin_settings']=True
+        window.evaluate_js("document.getElementById('adminFrame').contentDocument.getElementById('eventSettingsDialog').close()")
+        action("document.getElementById('adminFrame').contentDocument.querySelector('[data-transfer=upload]').click()",
+               "!!document.getElementById('adminFrame').contentDocument.querySelector('#websiteTransferDialog[open] #uploadPreview:not([hidden])')")
+        result['admin_upload_preview']=window.evaluate_js("(()=>{const d=document.getElementById('adminFrame').contentDocument;return d.querySelectorAll('#uploadRows tr').length===2&&!d.getElementById('confirmUpload').disabled&&d.getElementById('downloadTransfer').hidden;})()") and not manual_requests
+        window.evaluate_js("document.getElementById('adminFrame').contentDocument.getElementById('websiteTransferClose').click()")
+        action("document.getElementById('adminFrame').contentDocument.querySelector('[data-transfer=download]').click()",
+               "document.getElementById('adminFrame').contentDocument.getElementById('controlStatus').textContent.includes('Simulated website unavailable')")
+        result['admin_download_manual_failure']=len(manual_requests)==1 and window.evaluate_js("document.getElementById('adminFrame').contentDocument.getElementById('downloadPreview').hidden")
+        window.evaluate_js("document.getElementById('adminFrame').contentDocument.getElementById('websiteTransferClose').click()")
+        action("document.querySelector('[data-page=phones]').click();document.querySelector('[data-network-mode=wifi]').click()",
+               "!document.getElementById('phoneCodes').hidden&&document.getElementById('registrationAddress').textContent==='https://192.168.1.20:5443/'")
+        result['wireless_adapter_picker']=True
+        result['wifi_profile_qr']=window.evaluate_js("document.getElementById('wifiName').textContent==='Test router Wi-Fi'&&!document.getElementById('wifiCode').hidden&&document.getElementById('wifiCode').src.includes('mode=wifi')&&!document.getElementById('wifiCode').src.includes('192.168.137.1')")
+        failed_modes.add('lan')
+        window.evaluate_js("document.querySelector('[data-network-mode=lan]').click()")
+        result['old_qrs_hidden_during_switch']=window.evaluate_js("document.getElementById('phoneCodes').hidden&&!document.querySelector('[data-qr=registration]').getAttribute('src')")
+        wait_for("document.getElementById('networkStatus').textContent.includes('Test: no adapter')")
+        result['failed_mode_keeps_old_qrs_hidden']=window.evaluate_js("document.getElementById('phoneCodes').hidden&&document.getElementById('registrationAddress').textContent===''")
+        failed_modes.clear()
+        action("document.querySelector('[data-network-mode=lan]').click()","!document.getElementById('phoneCodes').hidden&&document.getElementById('registrationAddress').textContent==='https://10.0.0.20:5443/'")
+        result['lan_uses_ethernet_address']=window.evaluate_js("document.getElementById('wifiCode').hidden&&document.getElementById('joinNetworkTitle').textContent.includes('router')")
+        action("document.querySelector('[data-network-mode=phone-hotspot]').click()","!document.getElementById('phoneCodes').hidden&&document.getElementById('registrationAddress').textContent==='https://192.168.1.20:5443/'")
+        result['phone_hotspot_profile_qr']=window.evaluate_js("document.getElementById('wifiName').textContent==='Test phone hotspot'&&!document.getElementById('wifiCode').hidden")
+        action("document.getElementById('networkAdapter').value='192.168.50.20';document.getElementById('networkAdapter').dispatchEvent(new Event('change'))","!document.getElementById('phoneCodes').hidden&&document.getElementById('registrationAddress').textContent==='https://192.168.50.20:5443/'")
+        result['adapter_change_updates_qrs']=True
+        result['network_mode_switching']=True
+        action("document.querySelector('[data-network-mode=laptop-hotspot]').click()","!document.getElementById('phoneCodes').hidden&&document.getElementById('registrationAddress').textContent==='https://192.168.137.1:5443/'")
+        wait_for("!document.getElementById('phoneCodes').hidden&&document.querySelectorAll('#phoneCodes>article').length===2&&document.querySelector('[data-qr=registration]').naturalWidth>0")
+        result['two_step_phone_connection']=window.evaluate_js("!document.querySelector('#phoneCodes [data-qr=trust]')&&!!document.querySelector('details [data-qr=trust]')")
         action("document.querySelector('[data-page=sync]').click()","!!document.getElementById('adminFrame').contentDocument?.querySelector('.control-shell')")
         result['sync_embedded']=True
         result['sync_event_choices_removed']=window.evaluate_js("!document.getElementById('adminFrame').contentDocument.querySelector('#remoteEvent,#linkEventForm,[data-activate-event]')")
+        remembered_setup=host.core.load_settings()['desktop_setup']
         old_csrf=window.evaluate_js("document.querySelector('meta[name=desktop-csrf]').content")
         window.evaluate_js("document.getElementById('lockSoftware').click()")
         wait_for("document.querySelector('meta[name=desktop-csrf]').content!=="+json.dumps(old_csrf))
         wait_for("!document.getElementById('login').hidden")
         result['software_lock']=True
         action("document.getElementById('loginPassword').value='Abcdef';document.getElementById('loginForm').requestSubmit()","!document.getElementById('workspace').hidden")
-        result['setup_progress_remembered']=host.core.load_settings()['desktop_setup']['hotspot']['status']=='skipped'
+        result['setup_progress_remembered']=host.core.load_settings()['desktop_setup']==remembered_setup
         result['renderer']=str(window.gui.renderer)
         result['ok']=all(value for key,value in result.items() if key not in ('ok','external_browser_calls','renderer')) and result['external_browser_calls']==0
     except Exception as exc:
@@ -1301,6 +1490,8 @@ def desktop_smoke_test(host,report):
         result.update(error=str(exc),traceback=traceback.format_exc())
     finally:
         webbrowser.open=original_browser;host.core.setup_website_event=original_setup
+        host.core.website_request=original_request;host.inspect_networks=original_inspect
+        host.prepare_phones=original_prepare
         Path(report).write_text(json.dumps(result,indent=2),encoding='utf-8');window.destroy()
 
 

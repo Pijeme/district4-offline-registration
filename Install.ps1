@@ -1,5 +1,5 @@
 $ErrorActionPreference='Stop'
-$sourceExecutable=Join-Path $PSScriptRoot 'dist\IOWO Offline Registration 0.2.3.exe'
+$sourceExecutable=Join-Path $PSScriptRoot 'dist\IOWO Offline Registration 0.2.6.exe'
 if (-not (Test-Path -LiteralPath $sourceExecutable)) { throw 'Build or obtain the dist executable before installing.' }
 # Installation checks the embedded renderer once. Event startup never downloads it.
 $runtimeFound=$false
@@ -20,7 +20,7 @@ if (-not $runtimeFound) {
 }
 $installDirectory=Join-Path $env:LOCALAPPDATA 'Programs\IOWO Offline Registration'
 New-Item -ItemType Directory -Path $installDirectory -Force | Out-Null
-$targetExecutable=Join-Path $installDirectory 'IOWO Offline Registration 0.2.3.exe'
+$targetExecutable=Join-Path $installDirectory 'IOWO Offline Registration 0.2.6.exe'
 Copy-Item -LiteralPath $sourceExecutable -Destination $targetExecutable -Force
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'README.md') -Destination (Join-Path $installDirectory 'README.md') -Force
 $shell=New-Object -ComObject WScript.Shell
@@ -34,4 +34,4 @@ foreach ($shortcutFolder in $shortcutFolders) {
 }
 Write-Host "Installed: $targetExecutable"
 Write-Host 'Desktop and Start Menu shortcuts created. Existing registration data was not changed.'
-Write-Host 'Open IOWO Offline Registration to prepare the hotspot and local server.'
+Write-Host 'Open IOWO Offline Registration to prepare All Wi-Fi or your later saved local connection.'
