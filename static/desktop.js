@@ -13,7 +13,7 @@
     {id:'firewall',title:'Allow phone connections',description:'Windows must allow local phones to reach the registration server. Configure the rule, approve the Windows prompt, then verify.'},
     {id:'phone',title:'Prepare & test a phone',description:'Join the selected network, open registration, and allow camera access. Try registration and a photo on one phone. Connection help includes advanced certificate setup if needed.'},
     {id:'backup',title:'Prepare backups',description:'Choose a backup folder, preferably on a separate drive, and create a backup. Use Diagnostics to select a verified backup for restoration.'},
-    {id:'printer',title:'Connect printer',description:'Optional until printing is needed. Connect the Epson L1300, install its driver, and test your existing 100 × 148 mm printing settings.'},
+    {id:'printer',title:'Connect printer',description:'Optional until printing is needed. Connect the Epson L1300, install its driver, and test your existing 93 × 143 mm printing settings.'},
     {id:'sync',title:'Website synchronization',description:'Optional for local registration. Before exchanging records, deploy the website integration and authorize this laptop. Downloads and uploads run only when you choose them.'}
   ];
   async function post(path,data={}) {
@@ -37,7 +37,7 @@
     document.querySelectorAll('[data-page]').forEach(node=>node.classList.toggle('active',node.dataset.page===page));
     document.querySelectorAll('main>.page').forEach(node=>node.hidden=true);
     $('adminFrame').hidden=true;
-    const titles={admin:'Admin workspace',phones:'Connect your phones',setup:'Guided setup',sync:'Sync & backups',diagnostics:'Preparation diagnostics',password:'Software password',website:'Website event setup'};
+    const titles={admin:'Admin workspace',phones:'Connect your phones',setup:'Guided setup',sync:'Sync & backups',updates:'App updates',diagnostics:'Preparation diagnostics',password:'Software password',website:'Website event setup'};
     $('pageTitle').textContent=titles[page];
     if(page==='admin'||page==='sync'){
       const path=page==='admin'?'/event-registration?tab=admin':'/offline/sync';
@@ -141,7 +141,7 @@
       return;
     }
     $('connectionStatus').textContent=state.busy?'Checking local preparation…':state.phone_ready?'Laptop ready · phone server ready':'Laptop ready · phone setup available';
-    renderConnectedDevices();
+    renderConnectedDevices();renderAppUpdate();
     if(!initialized){initialized=true;const incomplete=firstIncomplete();stepIndex=incomplete<0?0:incomplete;showPage(!state.website_cached&&state.password_ready&&completed(steps[0])==='done'?'website':state.wizard_finished&&state.website_cached?'admin':incomplete<0?'admin':'setup');}
     if(page==='setup'&&completed(steps[stepIndex])==='done')goNext(stepIndex+1);
     if(page==='website'){ $('websiteConnect').disabled=state.busy;$('websiteProgress').textContent=state.busy?state.message:state.error||'';if(websitePending&&!state.busy){websitePending=false;if(state.website_cached&&!state.error){showPage('setup');message(state.message);}}}
@@ -149,6 +149,27 @@
     if(state.error)message(state.error,true);
   }
   document.addEventListener('click',event=>{const toggle=event.target.closest('[data-show]');if(toggle){const input=$(toggle.dataset.show),visible=input.type==='password';input.type=visible?'text':'password';toggle.textContent=visible?'Hide':'Show';toggle.setAttribute('aria-pressed',String(visible));}const nav=event.target.closest('[data-page]');if(nav)showPage(nav.dataset.page);const actionButton=event.target.closest('[data-action]');if(actionButton&&(!actionButton.dataset.confirm||confirm(actionButton.dataset.confirm)))perform(async()=>{const result=await post('action/'+actionButton.dataset.action);if(result.message)message(result.message);});});
+  function renderAppUpdate(){
+    const update=state.app_update||{},busy=['checking','downloading','preparing_install','installing'].includes(update.status);
+    $('appCurrentVersion').textContent=state.app_version||update.current_version||'';
+    $('appUpdateStatus').textContent=update.message||'Choose Check for updates when you are ready.';
+    $('checkAppUpdates').disabled=busy||update.status==='ready';
+    $('downloadAppUpdate').hidden=!update.version||!['available','error','cancelled'].includes(update.status);
+    $('downloadAppUpdate').textContent='Download '+(update.version||'update');$('downloadAppUpdate').disabled=busy;
+    $('installAppUpdate').hidden=update.status!=='ready';$('installAppUpdate').disabled=busy||state.busy;
+    $('cancelAppUpdate').hidden=!['checking','downloading'].includes(update.status);
+    const showProgress=['downloading','ready'].includes(update.status);
+    $('appUpdateProgress').hidden=!showProgress;$('appUpdateProgress').value=update.percent||0;
+    $('appUpdateBytes').hidden=!showProgress;
+    $('appUpdateBytes').textContent=((update.downloaded||0)/1048576).toFixed(1)+' / '+((update.total||0)/1048576).toFixed(1)+' MB · '+(update.percent||0)+'%';
+    $('appUpdateNotes').hidden=!update.notes;$('appUpdateNotesText').textContent=update.notes||'';
+  }
+  $('checkAppUpdates').addEventListener('click',()=>perform(()=>post('updates/check')));
+  $('downloadAppUpdate').addEventListener('click',()=>perform(()=>post('updates/download')));
+  $('cancelAppUpdate').addEventListener('click',()=>perform(()=>post('updates/cancel')));
+  $('installAppUpdate').addEventListener('click',()=>{
+    if(state.app_update?.status==='ready'&&confirm('Install version '+state.app_update.version+' and restart? Finish registration and printing first. A local recovery backup will be made and your records and settings will be kept.'))perform(()=>post('updates/install',{confirm:'yes'}));
+  });
   $('loginForm').addEventListener('submit',async event=>{event.preventDefault();$('loginError').textContent='';try{await post(state.password_configured?'login':'password',{password:$('loginPassword').value,confirm:$('loginConfirm').value});$('loginForm').reset();await refresh();}catch(error){$('loginError').textContent=error.message;}});
   $('passwordForm').addEventListener('submit',event=>{event.preventDefault();perform(async()=>{await post('password',{password:$('newPassword').value,confirm:$('newConfirm').value});$('passwordForm').reset();$('adminFrame').removeAttribute('src');$('adminFrame').dataset.path='';await refresh();showPage('setup');stepIndex=1;renderStep();message('Six-letter password saved. Connected phone Admin sessions must sign in again.');});});
   $('websiteForm').addEventListener('submit',event=>{event.preventDefault();perform(async()=>{await post('website',{website_url:$('websiteAddress').value,website_password:$('websitePassword').value});$('websitePassword').value='';websitePending=true;message('Downloading the website active event. Keep the software open.');});});

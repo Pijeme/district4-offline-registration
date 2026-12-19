@@ -1,4 +1,101 @@
-# Validation — 14 December 2026
+# Validation — 19 December 2026
+
+## Version 0.3.0 application updates
+
+- All 64 temporary-data tests pass. New checks cover manual-only release checks,
+  numeric versions, stable release/asset validation, official HTTPS redirect
+  restrictions, exact download size/checksum checks, cancellation, partial-file
+  cleanup, verified offline cache and revalidation before installer handoff.
+- Desktop update endpoints require the unlocked laptop and CSRF protection.
+  Installation requires explicit confirmation and waits for print dialogs,
+  preparation and website transfers. No check starts from startup/state polling.
+- Synthetic Windows handoff tests pass for successful update/restart, failed
+  installer rollback and unexpected-version rollback. Previous program files
+  and Windows Apps entries return, the old app restarts, and synthetic databases
+  stay unchanged. No public installer is executed by these tests.
+- The packaged WebView2 walkthrough passes the new App updates page, installed
+  version display, plain-text notes, separate check/download requests, verified
+  progress and declined-install safety, plus existing registration/printing tests.
+- Both full and update-only installer branches pass isolated installation tests.
+  App version 0.3.0 is installed locally and its Desktop/Start Menu shortcuts and
+  Windows Apps entry match the verified build. Full setup is about 320 MB; the
+  update-only package is about 39 MB and reuses the installed Microsoft runtime.
+- Release feed: `Pijeme/district4-offline-registration`, latest stable GitHub
+  Release. Publication is a separate, explicitly approved maintainer action;
+  builds contain no registration records, secrets or laptop certificates.
+
+## Version 0.2.9
+
+- All 53 temporary-data tests pass. Cancel print removes the complete job and
+  checklist, is idempotent, keeps other jobs and every attendee/status field, and
+  requires laptop administrator/CSRF access. Open native dialogs must finish or
+  be cancelled before their tracked job can be removed.
+- Print documents, browser CSS, native drawing bounds and PNG DPI metadata use
+  93 x 143 mm. Tests check the browser document size, the native payload and the
+  exported PNG's physical dimensions within 0.01 mm of the requested dimensions.
+  The existing renderer's composition and pixel resolution are retained.
+- The packaged WebView2 walkthrough verifies Cancel print beside Reprint remaining
+  IDs, whole-batch removal without attendee deletion or a blocking popup, and
+  the 93 x 143 mm native size. Its remaining printing/filter/transfer checks pass.
+- The new shareable installer passes isolated install, upgrade, installed-app
+  self-check and removal tests. Packaged helper/UI files match source and runtime
+  records/credentials are excluded. Physical output/alignment still requires a
+  paper test using actual size / 100% in the printer settings.
+
+## Shareable version 0.2.8 installer
+
+- `IOWO Offline Registration Setup 0.2.8.exe` is a single per-user Windows x64
+  installer. It contains the existing tested app, quick-start instructions and
+  Microsoft's offline WebView2 runtime installer; the runtime's Microsoft
+  Authenticode signature is valid. The compiler is the official portable NSIS
+  3.13 download, checked against its pinned SHA-256 hash.
+- A separately named test build runs the same installation/removal code with
+  isolated shortcuts and registry keys. Fresh installation, shortcut/Windows Apps
+  registration, updating, the installed app's temporary-data self-test, and
+  uninstall all pass. Synthetic data and unrelated files survive update/removal.
+  Existing Desktop shortcuts and live registrations are not changed by testing.
+- The runtime-already-installed path is exercised on this laptop. Installation
+  of a missing WebView2 runtime still needs verification on a clean Windows laptop;
+  setup checks for a usable registered runtime after running Microsoft's installer
+  and stops if that prerequisite is still missing.
+- Payloads are explicitly allowlisted. No local databases, settings, credentials,
+  certificate/private-key folders or attendee image folders are added. A build
+  receipt and installer hash are written alongside the generated artifacts in
+  `build` and `dist` respectively. Installers are unsigned.
+
+## Version 0.2.8
+
+- Print jobs is moved directly after Print selected in the printing toolbar. It
+  remains visible while its job panel is open and is available in each action view.
+- The packaged WebView2 walkthrough passes, verifying the button's new position,
+  visible active state, return to the attendee list and existing job confirmation.
+  Simulated printers and temporary records are used; no paper is printed.
+- Packaged templates, styles, scripts and the native print helper match source;
+  no runtime data or credentials are included. The installed executable and both
+  Desktop and Start Menu shortcuts were verified against version 0.2.8.
+
+## Version 0.2.7
+
+- All 51 temporary-data tests pass, including separate printer batches, explicit
+  physical confirmation, reprints, idempotent submissions, cancellation, driver
+  failure, interrupted-job recovery and concurrent payment changes.
+- Live transfer checks observe real intermediate counts and attendee names before
+  an upload completes. Download verification reports names/counts; a connection
+  failure never invents completion. Progress reads are local and require laptop
+  administrator access with the initiating session's CSRF token.
+- The source WebView2 walkthrough passes with two simulated printers. It verifies
+  nonmodal job tracking, confirmation in the tab, unpaid/unprinted/unreleased
+  filters, transfer preview progress, settings and the existing setup/connection
+  workflow. No paper is printed and no website or network settings are changed.
+- Windows print-helper syntax is checked. The helper uses the existing rendered
+  ID PNGs at 100 × 148 mm and records the printer actually chosen in the native
+  dialog. Real driver settings, multi-printer throughput and physical alignment
+  still require a test on event printers.
+- The version 0.2.7 executable passes the same WebView2 walkthrough, including
+  printer selection in settings, failure progress and settings transfer progress.
+  Source and bundled local HTTPS/ID-rendering self-checks pass. Archive checks
+  confirm that the print helper and UI match source and that no runtime databases,
+  attendee image folders, credentials or private certificates are included.
 
 ## Version 0.2.6
 

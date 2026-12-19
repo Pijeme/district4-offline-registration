@@ -1,0 +1,42 @@
+IOWO DISTRICT 4 - OFFLINE REGISTRATION
+
+1. Open IOWO Offline Registration using its Desktop shortcut.
+2. Create your laptop software password.
+3. For first setup, connect to the internet and sign in with the WEBSITE
+   EVENT-ADMIN password. The software downloads the website's active event,
+   ID design, directory and registrations. The website password is not saved.
+4. Follow Guided setup. Completed steps are skipped automatically. Phones,
+   firewall settings and printers can be prepared when you need them.
+5. Later openings use the downloaded event. Uploads and downloads are manual.
+
+APP UPDATES
+Open App updates in the laptop sidebar. Choose Check for updates, review its
+notes, then Download update. After it is verified, choose Install and restart
+when registration and printing are finished. The app makes a local backup and
+keeps your records and settings. It does not check or install updates on its own.
+
+PRINTING
+Install your printer's Windows driver separately. Select IDs and a printer,
+choose Print selected, configure the printer, then choose Print. Open Print jobs
+beside Print selected to confirm the physical IDs that actually printed.
+IDs print at 93 x 143 mm. Use actual size / 100% scaling. This leaves 3.5 mm on
+each edge inside a centered 100 x 150 mm laminating film.
+Cancel print removes a whole batch from Print jobs and keeps attendee records
+and saved confirmations. It does not stop pages already in the Windows queue.
+
+YOUR DATA
+This installation starts with no laptop records or saved website credentials.
+First event setup downloads the event's registrations after your explicit sign-in.
+Your data is stored separately in:
+  %LOCALAPPDATA%\IOWO District4 Offline
+Updating or uninstalling the application keeps that folder. Make backups in the
+software and save copies to a USB drive. Do not copy another laptop's settings
+or certificate files into your data folder.
+
+INSTALLATION
+Windows 10/11 on a 64-bit Intel/AMD laptop is required. Python is included in the
+application. Setup includes Microsoft's offline WebView2 installer and uses it
+only if that runtime is missing. Uninstall through Windows Settings > Apps.
+
+The setup file is unsigned; Windows may display an unknown-publisher notice.
+Install only the copy received from your trusted event administrator.

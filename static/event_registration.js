@@ -366,9 +366,10 @@
     }
     function filter() {
       const query = normalize($('eventSearch').value.trim()), area = $('eventFilterArea').value;
+      const pendingField={payment:'paid',print:'printed',release:'released'}[$('eventAdminView')?.value];
       let count = 0;
       rows.forEach(row => {
-        row.hidden = (admin && processed(row)!==(stage==='completed')) || !normalize(row.dataset.number+' '+row.dataset.search).includes(query) || !!(area && row.dataset.area !== area);
+        row.hidden = (admin && (stage==='jobs' || processed(row)!==(stage==='completed') || (pendingField && row.dataset[pendingField]==='1'))) || !normalize(row.dataset.number+' '+row.dataset.search).includes(query) || !!(area && row.dataset.area !== area);
         if (!row.hidden) count++;
       });
       const field = $('eventSort').value;
@@ -434,8 +435,13 @@
     };
     document.querySelectorAll('[data-stage]').forEach(button=>button.addEventListener('click',()=>{
       stage = button.dataset.stage;
-      document.querySelectorAll('[data-stage]').forEach(tab=>{tab.classList.toggle('active',tab===button);tab.setAttribute('aria-selected',String(tab===button));});
-      $('eventCompletedSummary').hidden = $('eventMealSummary').hidden = stage!=='completed';
+      document.querySelectorAll('[data-stage]').forEach(tab=>{tab.classList.toggle('active',tab===button);tab.setAttribute(tab.getAttribute('role')==='tab'?'aria-selected':'aria-pressed',String(tab===button));});
+      $('eventCompletedSummary').hidden = stage!=='completed';
+      if($('eventMealSummary')) $('eventMealSummary').hidden = stage!=='completed';
+      if($('eventPrintJobsPanel')) $('eventPrintJobsPanel').hidden = stage!=='jobs';
+      document.querySelector('.event-roster-wrap').hidden=stage==='jobs';
+      let setupConfirmed=false;try{setupConfirmed=localStorage.getItem('eventPrinterFirstPrintConfirmed.v1')==='1';}catch(_){}
+      document.querySelectorAll('[data-printer-first-use]').forEach(note=>{note.hidden=stage==='jobs'||setupConfirmed;});
       $('eventStageCaption').textContent = stage==='completed' ? 'completed delegates' : 'delegates for processing';
       filter();
     }));
@@ -443,7 +449,7 @@
     if(view) {
       try {const saved=localStorage.getItem('eventAdminView');if(['all','payment','print','release'].includes(saved)) view.value=saved;} catch {}
       shell.dataset.mode=view.value;
-      view.addEventListener('change',()=>{shell.dataset.mode=view.value;try{localStorage.setItem('eventAdminView',view.value);}catch{}});
+      view.addEventListener('change',()=>{shell.dataset.mode=view.value;try{localStorage.setItem('eventAdminView',view.value);}catch{}filter();});
     }
     filter();
     $('eventSearch').addEventListener('input',filter);
@@ -696,6 +702,164 @@
   const printResults = $('eventPrintResultsDialog');
   const visiblePrintRows = () => rows.filter(row => !row.hidden && row.dataset.printed !== '1');
   let beginPrint = async () => {}, rememberPrinterSetup = () => {};
+  if ($('eventPrintJobsPanel')) {
+    const selects=[...document.querySelectorAll('[data-printer-select]')],list=$('eventPrintJobsList'),jobStatus=$('eventPrintJobsStatus');
+    const printerKey='eventSelectedPrinter.v1',setupKey='eventPrinterFirstPrintConfirmed.v1';
+    let printer='',jobs=[],pollTimer,stopped=false,loadingJobs=false,lastSubmitted='',jobsGeneration=0;
+    const busyJobs=new Set(),checked=new Map(),opened=new Map();
+    try {printer=localStorage.getItem(printerKey)||'';} catch(_) {}
+    function setupHint() {
+      let confirmed=false;try{confirmed=localStorage.getItem(setupKey)==='1';}catch(_){}
+      document.querySelectorAll('[data-printer-first-use]').forEach(node=>node.hidden=confirmed||$('eventPrintJobsTab')?.classList.contains('active'));
+      if($('eventPrinterSetupStatus')) $('eventPrinterSetupStatus').textContent=confirmed?'A successful physical print has been confirmed.':'Confirm a successful physical print in Print jobs to finish setup.';
+      if($('eventPrinterSetupBadge')) {$('eventPrinterSetupBadge').textContent=confirmed?'Print confirmed':'Setup pending';$('eventPrinterSetupBadge').classList.toggle('is-confirmed',confirmed);}
+    }
+    rememberPrinterSetup=()=>{try{localStorage.setItem(setupKey,'1');}catch(_){}setupHint();};
+    setupHint();
+    $('eventPrinterSetupReset')?.addEventListener('click',()=>{try{localStorage.removeItem(setupKey);}catch(_){}setupHint();});
+    const printMessage=text=>{const node=$('eventPrintJobStatus')||$('eventPrintStatus');if(node)node.textContent=text;};
+    async function get(url) {
+      const response=await fetch(url,{credentials:'same-origin',cache:'no-store',headers:{'X-CSRF-Token':csrf},signal:AbortSignal.timeout(10000)});
+      if(!response.ok)throw Error('Could not read printer or job status. Refresh to try again.');
+      const result=await response.json();if(!result.ok)throw Error(result.error||'Printer check failed.');return result;
+    }
+    syncPrintSelection=()=>{
+      const available=new Set(rows.filter(row=>row.dataset.printed!=='1').map(row=>row.dataset.key));
+      for(const key of printSelection)if(!available.has(key))printSelection.delete(key);
+      const visible=visiblePrintRows(),selected=visible.filter(row=>printSelection.has(row.dataset.key));
+      document.querySelectorAll('.event-print-select').forEach(input=>{input.checked=printSelection.has(input.value);input.disabled=printBusy||input.closest('[data-attendee-row]')?.dataset.printed==='1';});
+      const all=$('eventPrintSelectAll');if(all){all.checked=!!visible.length&&selected.length===visible.length;all.indeterminate=!!selected.length&&selected.length<visible.length;all.disabled=printBusy||!visible.length;}
+      if($('eventPrintSelected')){$('eventPrintSelected').disabled=printBusy||!printer||!selected.length;$('eventPrintSelectionCount').textContent=selected.length+' ID'+(selected.length===1?'':'s')+' selected';}
+      if($('eventPrinterDialog')){$('eventPrinterDialog').disabled=printBusy||!printer||!selected.length;$('eventPrinterSelectionHint').textContent=selected.length+' IDs selected. Configure paper and quality before sending.';}
+      if($('eventPrintNow'))$('eventPrintNow').disabled=printBusy||!printer||!$('eventPrintable').complete||!$('eventPrintable').naturalWidth;
+      if($('eventPrintComplete'))$('eventPrintComplete').disabled=printBusy;
+    };
+    selects.forEach(select=>select.addEventListener('change',()=>{printer=select.value;selects.forEach(other=>other.value=printer);try{localStorage.setItem(printerKey,printer);}catch(_){}syncPrintSelection();}));
+    async function loadPrinters() {
+      try {
+        const result=await get('/event-registration/admin/printers');
+        if(!result.native)throw Error('Windows printer selection is available in the desktop software.');
+        const printers=result.printers;
+        if(!printers.some(item=>item.Name===printer))printer=(printers.find(item=>item.Default)||printers[0])?.Name||'';
+        selects.forEach(select=>{select.replaceChildren(new Option(printers.length?'Choose printer':'No installed printers',''),...printers.map(item=>new Option(item.Name+(item.WorkOffline?' (offline)':''),item.Name)));select.value=printer;});
+        jobStatus.textContent=printers.length?'':'Install or connect a printer, then refresh printers.';
+      }catch(failure){jobStatus.textContent=failure.message;selects.forEach(select=>select.replaceChildren(new Option('Printers unavailable','')));printer='';}
+      syncPrintSelection();
+    }
+    function node(tag,text,className=''){const element=document.createElement(tag);element.textContent=text;element.className=className;return element;}
+    const states={preparing:'Preparing / printer settings open',awaiting_confirmation:'Awaiting physical print confirmation',completed:'Physical prints confirmed',cancelled:'Cancelled',failed:'Submission not confirmed',interrupted:'Interrupted — check printer'};
+    function renderJobs() {
+      list.replaceChildren();
+      if($('eventPrintJobsCount'))$('eventPrintJobsCount').textContent=jobs.filter(job=>job.state==='awaiting_confirmation'||job.state==='preparing'||job.state==='interrupted'||job.state==='failed').length;
+      if(!jobs.length){list.append(node('p','No print jobs yet. Select IDs and choose Print selected.','event-help'));return;}
+      const groups=new Map();jobs.forEach(job=>{if(!groups.has(job.printer))groups.set(job.printer,[]);groups.get(job.printer).push(job);});
+      for(const [name,group] of groups){
+        const section=node('section','','event-printer-group');section.append(node('h3',name));
+        for(const job of group){
+          const detail=document.createElement('details');detail.className='event-print-job';detail.dataset.jobKey=job.key;
+          detail.open=opened.has(job.key)?opened.get(job.key):job.state!=='completed';
+          detail.addEventListener('toggle',()=>opened.set(job.key,detail.open));
+          const count=job.items.filter(item=>item.confirmed).length;
+          detail.append(node('summary','Job '+job.key.slice(0,8)+' · '+job.items.length+' IDs · '+count+' confirmed · '+(states[job.state]||job.state)));
+          detail.append(node('p',new Date(job.created_at).toLocaleString()+(job.parent_key?' · Retry of '+job.parent_key.slice(0,8):''),'event-help'),node('p',job.message,'event-help'));
+          const canConfirm=['awaiting_confirmation','failed','interrupted'].includes(job.state),selected=checked.get(job.key)||new Set();checked.set(job.key,selected);
+          for(const item of job.items){
+            const label=node('label','','event-print-result'),input=document.createElement('input');input.type='checkbox';input.value=item.key;
+            input.checked=item.confirmed||selected.has(item.key);input.disabled=item.confirmed||!canConfirm||busyJobs.has(job.key);
+            input.addEventListener('change',()=>input.checked?selected.add(item.key):selected.delete(item.key));
+            const text=node('span','');text.append(node('strong','#'+item.number+' · '+item.name),node('small','Area '+item.area+' · '+item.church),node('small',item.confirmed?'Physical printing confirmed for this job.':'Confirm only after this physical ID prints successfully.'));
+            label.append(input,text);detail.append(label);
+          }
+          const actions=node('div','','event-actions');
+          const save=node('button','Mark selected as printed','event-btn');save.type='button';save.disabled=!canConfirm||busyJobs.has(job.key);
+          save.addEventListener('click',()=>saveJob(job));actions.append(save);
+          const remaining=job.items.filter(item=>!item.confirmed).length;
+          if(remaining&&job.state!=='preparing'){
+            const retry=node('button','Reprint remaining IDs ('+remaining+')','event-btn secondary');retry.type='button';retry.disabled=busyJobs.has(job.key)||printBusy;
+            retry.addEventListener('click',async()=>{
+              if(!printer){jobStatus.textContent='Choose a printer for the retry first.';return;}
+              if(selected.size&&canConfirm&&!await saveJob(job))return;
+              const current=jobs.find(item=>item.key===job.key);const keys=current.items.filter(item=>!item.confirmed).map(item=>item.key);
+              if(keys.length)beginPrint(keys,job.key);
+            });actions.append(retry);
+          }
+          const cancel=node('button','Cancel print','event-btn danger');cancel.type='button';cancel.dataset.cancelPrint=job.key;
+          cancel.disabled=busyJobs.has(job.key)||job.state==='preparing';
+          cancel.title=job.state==='preparing'?'Finish or cancel the open printer settings dialog first.':'Remove this entire batch from Print jobs. Attendee records and saved confirmations are kept.';
+          cancel.addEventListener('click',()=>cancelJob(job));actions.append(cancel);
+          detail.append(actions);section.append(detail);
+        }
+        list.append(section);
+      }
+    }
+    async function loadJobs() {
+      if(loadingJobs||stopped)return;loadingJobs=true;
+      const generation=jobsGeneration;
+      try {
+        const result=await get('/event-registration/admin/print/jobs?event_id='+encodeURIComponent(shell.dataset.eventId));
+        if(generation!==jobsGeneration)return;
+        jobs=result.jobs;renderJobs();
+        const submitted=jobs.find(job=>job.key===lastSubmitted);
+        if(submitted&&submitted.state!=='preparing'){
+          printMessage(submitted.state==='awaiting_confirmation'?'Batch sent to '+submitted.printer+'. Confirm physical prints in Print jobs.':submitted.message);
+          lastSubmitted='';
+        }
+      }
+      catch(failure){jobStatus.textContent=failure.message;}
+      finally{loadingJobs=false;scheduleJobs();}
+    }
+    function scheduleJobs(){clearTimeout(pollTimer);if(!stopped&&jobs.some(job=>job.state==='preparing'))pollTimer=setTimeout(loadJobs,800);}
+    async function cancelJob(job) {
+      if(busyJobs.has(job.key))return;
+      busyJobs.add(job.key);renderJobs();
+      try {
+        await post('/event-registration/admin/print/jobs/'+job.key+'/cancel',formData({confirm:'yes'}));
+        jobsGeneration++;
+        jobs=jobs.filter(item=>item.key!==job.key);checked.delete(job.key);opened.delete(job.key);
+        if(lastSubmitted===job.key)lastSubmitted='';
+        jobStatus.textContent='Print job removed. Attendee records and saved physical print confirmations are kept. Already submitted pages may still print.';
+        renderJobs();await loadJobs();
+      }catch(failure){jobStatus.textContent=failure.message;}
+      finally{busyJobs.delete(job.key);renderJobs();}
+    }
+    async function saveJob(job) {
+      const selected=checked.get(job.key);if(!selected?.size){jobStatus.textContent='Check the IDs that physically printed first.';return false;}
+      busyJobs.add(job.key);renderJobs();
+      try {
+        const data=formData({physical_confirmed:'yes'});selected.forEach(key=>data.append('keys',key));
+        const result=await post('/event-registration/admin/print/jobs/'+job.key+'/confirm',data);
+        jobsGeneration++;
+        Object.assign(job,{items:result.items,state:result.state});
+        selected.clear();jobStatus.textContent=result.errors.length?result.errors.join('\n'):'Physical print confirmations saved.';
+        await loadJobs();if(jobs.find(item=>item.key===job.key)?.items.some(item=>item.confirmed))rememberPrinterSetup();await refreshProgress();return !result.errors.length;
+      }catch(failure){jobStatus.textContent=failure.message;return false;}
+      finally{busyJobs.delete(job.key);renderJobs();}
+    }
+    beginPrint=async(keys,parent='')=>{
+      if(printBusy||!keys.length)return;
+      if(!printer){jobStatus.textContent='Choose a printer first.';return;}
+      printBusy=true;syncPrintSelection();printMessage('Preparing IDs and opening printer settings…');
+      try {
+        const key=crypto.randomUUID().replaceAll('-','');
+        const data=formData({event_id:shell.dataset.eventId,native:'yes',printer,job_key:key,parent_key:parent});keys.forEach(key=>data.append('keys',key));
+        await post(shell.dataset.printPrepareUrl,data);keys.forEach(key=>printSelection.delete(key));
+        lastSubmitted=key;
+        printMessage('Printer settings are opening. After choosing Print, review the batch in Print jobs.');await loadJobs();
+      }catch(failure){printMessage(failure.message);}
+      finally{printBusy=false;syncPrintSelection();renderJobs();}
+    };
+    $('eventPrintSelectAll')?.addEventListener('change',event=>{visiblePrintRows().forEach(row=>event.target.checked?printSelection.add(row.dataset.key):printSelection.delete(row.dataset.key));syncPrintSelection();});
+    $('eventAttendeeRows')?.addEventListener('change',event=>{if(event.target.matches('.event-print-select')){event.target.checked?printSelection.add(event.target.value):printSelection.delete(event.target.value);syncPrintSelection();}});
+    const selectedKeys=()=>visiblePrintRows().filter(row=>printSelection.has(row.dataset.key)).map(row=>row.dataset.key);
+    $('eventPrintSelected')?.addEventListener('click',()=>beginPrint(selectedKeys()));
+    $('eventPrinterDialog')?.addEventListener('click',()=>{settingsDialog.close();beginPrint(selectedKeys());});
+    $('eventAttendeeRows')?.addEventListener('click',event=>{const link=event.target.closest('.event-print-link');if(!link||event.ctrlKey||event.metaKey||event.shiftKey||event.altKey)return;event.preventDefault();beginPrint([link.closest('[data-attendee-row]').dataset.key]);});
+    $('eventRefreshPrinters')?.addEventListener('click',loadPrinters);$('eventRefreshPrintJobs').addEventListener('click',loadJobs);
+    $('eventPrintJobsTab')?.addEventListener('click',loadJobs);
+    window.addEventListener('pagehide',()=>{stopped=true;clearTimeout(pollTimer);});
+    window.addEventListener('pageshow',()=>{stopped=false;loadJobs();});
+    loadPrinters();loadJobs();
+  }
   if (printResults) {
     let printItems = [], printFrame = null, savingPrintResults = false, retryingPrint = false;
     const resultList=$('eventPrintResultsList'), resultSave=$('eventPrintResultsSave');
@@ -774,7 +938,7 @@
     }
     beginPrint = async keys => {
       if(printBusy || !keys.length) return;
-      printBusy=true;syncPrintSelection();error('eventGlobalError','');printMessage('Preparing '+keys.length+' ID'+(keys.length===1?'':'s')+' at 100 × 148 mm…');
+      printBusy=true;syncPrintSelection();error('eventGlobalError','');printMessage('Preparing '+keys.length+' ID'+(keys.length===1?'':'s')+' at 93 × 143 mm…');
       try {
         const data=formData({event_id:shell.dataset.eventId});keys.forEach(key=>data.append('keys',key));
         const job=await post(shell.dataset.printPrepareUrl,data);

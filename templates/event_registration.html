@@ -3,7 +3,7 @@
 {% from '_website_transfers.html' import download, upload %}
 {% block title %}Event Registration · District 4{% endblock %}
 {% block content %}
-<link rel="stylesheet" href="{{ url_for('static',filename='event_registration.css',v='14') }}">
+<link rel="stylesheet" href="{{ url_for('static',filename='event_registration.css',v='15') }}">
 <div class="event-shell" data-csrf="{{ csrf }}" data-view="{{ view }}" data-mode="all"
      data-admin="{{ '1' if tab=='admin' and admin else '0' }}" data-event-id="{{ event.id if event else '' }}" data-print-prepare-url="{{ url_for('event_print_prepare') if admin else '' }}"
      data-live-url="{{ url_for('event_progress',event=event.id,admin=1 if tab=='admin' and admin else 0,list=1 if tab in ('attendees','admin') else 0) if event and view in ('main','release') and (tab!='admin' or admin) else '' }}">
@@ -88,9 +88,10 @@
         <div class="event-settings-grid">
           <section class="event-settings-card event-settings-print" aria-labelledby="eventPrinterSettingsTitle">
             <div class="event-settings-card-heading"><span class="event-settings-icon">{{ icon('print') }}</span><h3 id="eventPrinterSettingsTitle">Printing</h3><span id="eventPrinterSetupBadge" class="event-settings-badge">Setup pending</span></div>
-            <div class="event-settings-paper"><div><span>ID size</span><strong>100 × 148 mm</strong></div><div><span>Print scale</span><strong>100%</strong></div></div>
+            <div class="event-settings-paper"><div><span>ID size</span><strong>93 × 143 mm</strong></div><div><span>Print scale</span><strong>100%</strong></div></div>
             <p id="eventPrinterSetupStatus" class="event-help" role="status" aria-live="polite"></p>
             <p class="event-help">Set paper size and quality in the print dialog before printing.</p>
+            {% if desktop %}<label>Printer<select data-printer-select aria-label="Printer in settings"><option value="">Loading printers…</option></select></label>{% endif %}
             <div class="event-settings-card-actions"><button class="event-btn" id="eventPrinterDialog" type="button" disabled>{{ icon('print') }}Open printer dialog</button><p id="eventPrinterSelectionHint" class="event-help">Select IDs in the attendee list to enable printing.</p><button class="event-settings-reset" id="eventPrinterSetupReset" type="button">{{ icon('undo') }}Reset first-print setup</button></div>
           </section>
           <section class="event-settings-card"><div class="event-settings-card-heading"><span class="event-settings-icon">{{ icon('sync') }}</span><h3>Laptop controls</h3></div><p class="event-help">Online synchronization is manual. Open these controls on the laptop for downloads, upload previews, conflict review, and local backups.</p><a class="event-btn" href="{{ url_for('sync_page') }}">Open laptop controls</a></section>
@@ -121,7 +122,15 @@
       <h2>Delegates by area</h2><p class="event-help">Totals cover this event. Completed means payment, physical printing and physical ID release are all confirmed.</p><table class="event-area-summary"><thead><tr><th>Area</th><th>Registered</th><th>Completed</th></tr></thead><tbody id="eventAreaSummaryRows"></tbody></table>
     </section>
     <p class="event-printer-hint" data-printer-first-use data-feature="print" hidden>Printer setup is awaiting a successful print. Choose your printer and quality/paper settings, then print the selected IDs. If printing fails or is cancelled, retry. Setup stays pending until you confirm a physical ID printed successfully.</p>
-    <div class="event-bulk-print event-actions" data-feature="print"><span>100 × 148 mm per ID</span><span id="eventPrintSelectionCount" role="status">0 IDs selected</span><button class="event-btn" id="eventPrintSelected" type="button" disabled>Print selected</button></div>
+    <div class="event-bulk-print event-actions">
+      <button class="event-btn" id="eventPrintSelected" type="button" data-feature="print" disabled>Print selected</button>
+      {% if desktop %}
+      <button class="event-btn secondary event-print-jobs-toggle" id="eventPrintJobsTab" type="button" aria-pressed="false" aria-controls="eventPrintJobsPanel" data-stage="jobs">Print jobs <span id="eventPrintJobsCount">0</span></button>
+      <label class="event-printer-select" data-feature="print">Printer<select data-printer-select aria-label="Printer for selected IDs"><option value="">Loading printers…</option></select></label>
+      <button class="event-btn secondary" type="button" id="eventRefreshPrinters" data-feature="print">Refresh printers</button>
+      {% endif %}
+      <span id="eventPrintSelectionCount" role="status" data-feature="print">0 IDs selected</span><span data-feature="print">93 × 143 mm per ID</span>
+    </div>
     <p id="eventPrintJobStatus" class="event-help" role="status" aria-live="polite"></p>
     <div class="event-table-wrap event-roster-wrap">
       <table class="event-table event-roster-table">
@@ -187,7 +196,7 @@
     <section class="event-panel event-confirmation"><span class="event-pill success">Registration complete</span><h1>You're registered!</h1><img class="event-confirmation-photo" src="{{ url_for('event_image',key=attendee.key,side='photo') }}" alt="{{ attendee.name }}"><h2>{{ attendee.name }}</h2><p>{{ event.name }} &middot; Attendee {{ attendee.number }}</p><p>Area {{ attendee.area }} &middot; {{ attendee.church }}</p><p class="event-help">Your details and photo are saved.</p><h2>Would you like to register another attendee?</h2><div class="event-actions"><a class="event-btn" id="eventRegisterAnother" href="{{ url_for('event_registration',new=1) }}">Register another</a><a class="event-btn secondary" id="eventRegistrationExit" href="{{ url_for('event_registration',tab='attendees') }}">Exit</a></div></section>
 
   {% elif view=='print' %}
-    <section class="event-panel event-no-print event-print-controls"><a class="event-text-link" href="{{ url_for('event_registration',tab='admin',event=event.id) }}">← Attendee list</a><h1>{{ attendee.name }}</h1><p>{{ event.name }} · Area {{ attendee.area }} · {{ attendee.church }}</p><div class="event-actions"><button class="event-btn{{ ' printed' if attendee.physical_printed else '' }}" id="eventPrintNow" disabled>Print ID</button><a class="event-btn secondary" id="eventDownloadID" href="{{ url_for('event_image',key=attendee.key,side='id',download=1) }}">Download PNG</a></div><p class="event-help">Fixed ID size: 100 × 148 mm. Use actual size / 100% in the print dialog.</p><p class="event-printer-hint" data-printer-first-use hidden>Printer setup is awaiting a successful print. Choose your printer and quality/paper settings, then print this ID. If printing fails or is cancelled, retry. Setup stays pending until you confirm a physical ID printed successfully.</p><label class="event-check event-print-complete"><input type="checkbox" id="eventPrintComplete" data-status-url="{{ url_for('event_status',key=attendee.key) }}" data-revision="{{ attendee.revision }}" {% if attendee.physical_printed %}checked{% endif %}>I confirm the physical ID has been printed successfully.</label><p id="eventPrintStatus" role="status">{{ 'Physical print confirmed.' if attendee.physical_printed else 'Confirm only after the physical ID is printed. Downloading alone does not qualify.' }}</p></section><div class="event-print-card" data-key="{{ attendee.key }}"><img id="eventPrintable" src="{{ url_for('event_image',key=attendee.key,side='id') }}" alt="Event ID for {{ attendee.name }}"></div>
+    <section class="event-panel event-no-print event-print-controls"><a class="event-text-link" href="{{ url_for('event_registration',tab='admin',event=event.id) }}">← Attendee list</a><h1>{{ attendee.name }}</h1><p>{{ event.name }} · Area {{ attendee.area }} · {{ attendee.church }}</p><div class="event-actions"><button class="event-btn{{ ' printed' if attendee.physical_printed else '' }}" id="eventPrintNow" disabled>Print ID</button><a class="event-btn secondary" id="eventDownloadID" href="{{ url_for('event_image',key=attendee.key,side='id',download=1) }}">Download PNG</a></div><p class="event-help">Fixed ID size: 93 × 143 mm. Use actual size / 100% in the print dialog.</p><p class="event-printer-hint" data-printer-first-use hidden>Printer setup is awaiting a successful print. Choose your printer and quality/paper settings, then print this ID. If printing fails or is cancelled, retry. Setup stays pending until you confirm a physical ID printed successfully.</p><label class="event-check event-print-complete"><input type="checkbox" id="eventPrintComplete" data-status-url="{{ url_for('event_status',key=attendee.key) }}" data-revision="{{ attendee.revision }}" {% if attendee.physical_printed %}checked{% endif %}>I confirm the physical ID has been printed successfully.</label><p id="eventPrintStatus" role="status">{{ 'Physical print confirmed.' if attendee.physical_printed else 'Confirm only after the physical ID is printed. Downloading alone does not qualify.' }}</p></section><div class="event-print-card" data-key="{{ attendee.key }}"><img id="eventPrintable" src="{{ url_for('event_image',key=attendee.key,side='id') }}" alt="Event ID for {{ attendee.name }}"></div>
 
   {% elif view=='release' %}
     <section class="event-panel event-release-panel" id="eventReleasePanel" data-key="{{ attendee.key }}" data-revision="{{ attendee.revision }}" data-paid="{{ attendee.paid }}" data-printed="{{ attendee.physical_printed }}" data-released="{{ attendee.released }}" data-status-url="{{ url_for('event_status',key=attendee.key) }}" data-share-url="{{ url_for('event_image',key=attendee.key,side='shared') }}">
@@ -201,11 +210,19 @@
   {% elif view=='ticket' %}
     <section class="event-panel event-confirmation"><span class="event-pill success">Registered attendee</span><h1>{{ attendee.name }}</h1><h2>{{ event.name }}</h2><p>Area {{ attendee.area }} · {{ attendee.church }}</p></section>
   {% endif %}
-  {% if admin and (view=='print' or view=='main' and tab=='admin') %}
+  {% if desktop and admin and (view=='print' or view=='main' and tab=='admin') %}
+  <section id="eventPrintJobsPanel" class="event-panel event-no-print" {% if view=='main' %}hidden{% endif %}>
+    <div class="event-heading"><div><h2>Print jobs</h2><p class="event-help">Grouped by the printer used. Keep working while printing, then confirm the physical IDs here.</p></div><button id="eventRefreshPrintJobs" type="button" class="event-btn secondary">Refresh jobs</button></div>
+    <label class="event-printer-select">Printer for new jobs and retries<select data-printer-select aria-label="Printer for new jobs and retries"><option value="">Loading printers…</option></select></label>
+    <p class="event-help">Cancel print removes the whole batch from this list and keeps attendee records and saved print confirmations. Pages already sent to a printer may still print; cancel those in the Windows printer queue if needed.</p>
+    <p id="eventPrintJobsStatus" role="status" aria-live="polite"></p><div id="eventPrintJobsList"></div>
+  </section>
+  {% endif %}
+  {% if not desktop and admin and (view=='print' or view=='main' and tab=='admin') %}
   <dialog id="eventPrintResultsDialog" class="event-dialog event-print-results-dialog"><div class="event-heading"><h2>Which IDs printed successfully?</h2><button class="event-close" type="button" id="eventPrintResultsClose" aria-label="Close print confirmation">&times;</button></div><p class="event-help">Check the IDs that physically printed successfully. Reprint remaining IDs saves those checked as printed, then prints only the unchecked IDs again.</p><div id="eventPrintResultsList"></div><p id="eventPrintResultsStatus" class="event-help" role="status" aria-live="polite"></p><div class="event-actions"><button class="event-btn" id="eventPrintResultsSave" type="button" disabled>Mark selected as printed</button><button class="event-btn secondary" id="eventPrintResultsRetry" type="button" disabled>Reprint remaining IDs</button><button class="event-btn secondary" id="eventPrintResultsDone" type="button">Nothing printed / Close</button></div></dialog>
   {% endif %}
   <dialog id="eventConfirmDialog" class="event-dialog event-confirm-dialog"><h2>Change status?</h2><p id="eventConfirmMessage"></p><label id="eventConfirmPasswordLabel" hidden>Event admin password<input id="eventConfirmPassword" type="password" autocomplete="off" maxlength="256"></label><div class="event-actions"><button class="event-btn" id="eventConfirmYes">Yes, change status</button><button class="event-btn secondary" id="eventConfirmCancel">Cancel</button></div></dialog>
 </div>
-<script src="{{ url_for('static',filename='event_registration.js',v='22') }}" defer></script>
+<script src="{{ url_for('static',filename='event_registration.js',v='23') }}" defer></script>
 {% if desktop and admin and view=='main' and tab=='admin' %}<script src="{{ url_for('static',filename='offline.js') }}" defer></script>{% endif %}
 {% endblock %}

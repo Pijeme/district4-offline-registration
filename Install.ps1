@@ -1,5 +1,8 @@
 $ErrorActionPreference='Stop'
-$sourceExecutable=Join-Path $PSScriptRoot 'dist\IOWO Offline Registration 0.2.6.exe'
+$versionMatch=[regex]::Match([IO.File]::ReadAllText((Join-Path $PSScriptRoot 'launcher.py')),"(?m)^APP_VERSION='(\d+\.\d+\.\d+)'\r?$")
+if (-not $versionMatch.Success) { throw 'Cannot read the application version from launcher.py.' }
+$appVersion=$versionMatch.Groups[1].Value
+$sourceExecutable=Join-Path $PSScriptRoot "dist\IOWO Offline Registration $appVersion.exe"
 if (-not (Test-Path -LiteralPath $sourceExecutable)) { throw 'Build or obtain the dist executable before installing.' }
 # Installation checks the embedded renderer once. Event startup never downloads it.
 $runtimeFound=$false
@@ -20,7 +23,7 @@ if (-not $runtimeFound) {
 }
 $installDirectory=Join-Path $env:LOCALAPPDATA 'Programs\IOWO Offline Registration'
 New-Item -ItemType Directory -Path $installDirectory -Force | Out-Null
-$targetExecutable=Join-Path $installDirectory 'IOWO Offline Registration 0.2.6.exe'
+$targetExecutable=Join-Path $installDirectory "IOWO Offline Registration $appVersion.exe"
 Copy-Item -LiteralPath $sourceExecutable -Destination $targetExecutable -Force
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'README.md') -Destination (Join-Path $installDirectory 'README.md') -Force
 $shell=New-Object -ComObject WScript.Shell

@@ -9,6 +9,7 @@ import time
 import sqlite3
 import sys
 import tempfile
+import threading
 import unittest
 import uuid
 import zipfile
@@ -178,7 +179,13 @@ class RegistrationTests(RegistrationFixture):
             self.assertEqual(response.status_code,200,(path,response.data[:300]))
         response=self.client.post('/event-registration/admin/print/prepare',headers=headers,data=dict(event_id=self.event_id,keys=[person['key']]))
         self.assertEqual(response.status_code,200,response.data)
-        self.assertIn('100mm 148mm',response.json['html'])
+        self.assertIn('93mm 143mm',response.json['html'])
+        self.assertEqual((response.json['width_mm'],response.json['height_mm']),(93,143))
+        image=self.client.get('/event-registration/image/'+person['key']+'/id.png')
+        with Image.open(io.BytesIO(image.data)) as printed:
+            dpi_x,dpi_y=printed.info['dpi']
+            self.assertAlmostEqual(printed.width/dpi_x*25.4,93,delta=.01)
+            self.assertAlmostEqual(printed.height/dpi_y*25.4,143,delta=.01)
         self.assertEqual(self.db_person(person['key'])['physical_printed'],0)
 
     def test_csrf_local_only_controls_and_public_data_boundaries(self):
@@ -237,6 +244,137 @@ class RegistrationTests(RegistrationFixture):
         self.assertEqual(self.db_person(person['key'])['name'],'Test Delegate')
         self.assertTrue((self.root/'event_assets'/self.photo).is_file())
         self.assertFalse(pending.exists())
+
+
+class PrintJobsTests(RegistrationFixture):
+    def setUp(self):
+        super().setUp()
+        self.headers=self.csrf(admin=True)
+        self.submissions=[]
+        def print_job(payload,directory):
+            self.submissions.append(payload)
+            self.assertEqual((payload['width_mm'],payload['height_mm']),(93,143))
+            for path in payload['images']:
+                self.assertTrue(Path(path).is_relative_to(self.root))
+                with Image.open(path) as picture:
+                    self.assertEqual(picture.format,'PNG')
+                    self.assertGreater(picture.width,0)
+            return dict(ok=True,printer=payload['printer'])
+        self.config=patch.dict(core.app.config,NATIVE_PRINT_HANDLER=print_job,
+            PRINTER_LIST_HANDLER=lambda:dict(ok=True,printers=[dict(Name='Printer A',Default=True),dict(Name='Printer B')]))
+        self.config.start();self.addCleanup(self.config.stop)
+
+    def start_job(self,people,printer='Printer A',key=None,parent=''):
+        key=key or uuid.uuid4().hex
+        response=self.client.post('/event-registration/admin/print/prepare',headers=self.headers,
+            data=dict(event_id=self.event_id,keys=[person['key'] for person in people],native='yes',printer=printer,job_key=key,parent_key=parent))
+        self.assertEqual(response.status_code,200,response.data)
+        deadline=time.monotonic()+10
+        while key in core._active_print_jobs and time.monotonic()<deadline:time.sleep(.02)
+        self.assertNotIn(key,core._active_print_jobs)
+        return key
+
+    def jobs(self):
+        response=self.client.get('/event-registration/admin/print/jobs?event_id='+str(self.event_id),headers=self.headers)
+        self.assertEqual(response.status_code,200,response.data)
+        return response.json['jobs']
+
+    def test_multiple_printers_keep_separate_batches_and_physical_confirmation(self):
+        first=self.create_person(name='First ID');second=self.create_person(name='Second ID')
+        job_a=self.start_job([first,second]);job_b=self.start_job([second],printer='Printer B')
+        self.assertEqual({job['printer'] for job in self.jobs()},{'Printer A','Printer B'})
+        self.assertTrue(all(job['state']=='awaiting_confirmation' for job in self.jobs()))
+        self.assertFalse(self.db_person(first['key'])['physical_printed'])
+        # Payment may change while the batch is printing; unchanged ID details can still be confirmed.
+        self.client.post('/event-registration/admin/status/'+first['key'],headers=self.headers,data=dict(field='paid',value=1,revision=1))
+        response=self.client.post('/event-registration/admin/print/jobs/'+job_a+'/confirm',headers=self.headers,
+            data=dict(keys=[first['key']],physical_confirmed='yes'))
+        self.assertEqual(response.status_code,200,response.data)
+        self.assertTrue(self.db_person(first['key'])['physical_printed'])
+        self.assertFalse(self.db_person(first['key'])['released'])
+        self.assertFalse(self.db_person(second['key'])['physical_printed'])
+        self.assertFalse(next(job for job in self.jobs() if job['key']==job_b)['items'][0]['confirmed'])
+        self.assertEqual(self.db_person(first['key'])['created_at'],first['created_at'])
+        # A deliberate retry is a new job with its own checklist.
+        retry=self.start_job([second],printer='Printer B',parent=job_a)
+        self.assertEqual(next(job for job in self.jobs() if job['key']==retry)['parent_key'],job_a)
+        self.assertEqual(len(self.submissions),3)
+
+    def test_cancel_failure_and_interrupted_jobs_never_confirm_or_resubmit(self):
+        person=self.create_person()
+        with patch.dict(core.app.config,NATIVE_PRINT_HANDLER=lambda *args:dict(ok=True,cancelled=True,printer='Changed printer')):
+            cancelled=self.start_job([person])
+        self.assertEqual(self.jobs()[0]['state'],'cancelled')
+        self.assertEqual(self.jobs()[0]['printer'],'Changed printer')
+        with patch.dict(core.app.config,NATIVE_PRINT_HANDLER=lambda *args:dict(ok=False,error='Simulated driver failure')):
+            failed=self.start_job([person])
+        self.assertFalse(self.db_person(person['key'])['physical_printed'])
+        with core.app.app_context():
+            core.get_db().execute("UPDATE offline_print_jobs SET state='preparing' WHERE key=?",(failed,));core.get_db().commit()
+        history=self.jobs();self.assertEqual(next(job for job in history if job['key']==failed)['state'],'interrupted')
+        self.assertEqual(self.submissions,[])
+        self.assertEqual(self.client.post('/event-registration/admin/print/jobs/'+cancelled+'/confirm',headers=self.headers,
+            data=dict(keys=[person['key']],physical_confirmed='yes')).status_code,409)
+        # Interrupted/partially submitted jobs can still be confirmed after inspecting the paper.
+        self.assertEqual(self.client.post('/event-registration/admin/print/jobs/'+failed+'/confirm',headers=self.headers,
+            data=dict(keys=[person['key']],physical_confirmed='yes')).status_code,200)
+
+    def test_duplicate_request_is_idempotent_and_reprinted_ids_need_new_confirmation(self):
+        person=self.create_person(physical_printed=1,printed=1)
+        key=self.start_job([person]);self.start_job([person],key=key)
+        self.assertEqual(len(self.submissions),1)
+        self.assertFalse(self.jobs()[0]['items'][0]['confirmed'])
+        response=self.client.post('/event-registration/admin/print/jobs/'+key+'/confirm',headers=self.headers,
+            data=dict(keys=[person['key']],physical_confirmed='yes'))
+        self.assertEqual(response.status_code,200,response.data)
+        self.assertEqual(self.jobs()[0]['state'],'completed')
+
+    def test_printed_details_changes_are_reviewed_and_controls_are_laptop_only(self):
+        person=self.create_person();key=self.start_job([person])
+        with core.app.app_context():
+            core.get_db().execute('UPDATE event_attendees SET name=? WHERE key=?',('Changed Name',person['key']));core.get_db().commit()
+        response=self.client.post('/event-registration/admin/print/jobs/'+key+'/confirm',headers=self.headers,
+            data=dict(keys=[person['key']],physical_confirmed='yes'))
+        self.assertEqual(len(response.json['errors']),1)
+        self.assertFalse(self.db_person(person['key'])['physical_printed'])
+        for path in ['/event-registration/admin/printers','/event-registration/admin/print/jobs?event_id='+str(self.event_id)]:
+            self.assertEqual(self.client.get(path,headers=self.headers,environ_base={'REMOTE_ADDR':'192.168.137.2'}).status_code,403)
+            self.assertEqual(core.app.test_client().get(path,headers=self.headers).status_code,403)
+        self.assertEqual(self.client.post('/event-registration/admin/print/jobs/'+key+'/confirm',headers=self.headers,
+            data=dict(keys=[person['key']])).status_code,400)
+
+    def test_cancel_removes_entire_batch_and_keeps_records_confirmations_and_other_jobs(self):
+        first=self.create_person(name='Confirmed ID',paid=1)
+        second=self.create_person(name='Unprinted ID')
+        key=self.start_job([first,second])
+        other=self.start_job([second],printer='Printer B')
+        self.client.post('/event-registration/admin/print/jobs/'+key+'/confirm',headers=self.headers,
+            data=dict(keys=[first['key']],physical_confirmed='yes'))
+        saved=[self.db_person(person['key']) for person in (first,second)]
+        url='/event-registration/admin/print/jobs/'+key+'/cancel'
+        response=self.client.post(url,headers=self.headers,data=dict(confirm='yes'))
+        self.assertEqual(response.status_code,200,response.data)
+        self.assertEqual([job['key'] for job in self.jobs()],[other])
+        with core.app.app_context():
+            self.assertIsNone(core.get_db().execute('SELECT * FROM offline_print_jobs WHERE key=?',(key,)).fetchone())
+        self.assertEqual([self.db_person(person['key']) for person in (first,second)],saved)
+        self.assertEqual(self.client.post(url,headers=self.headers,data=dict(confirm='yes')).status_code,200)
+        self.assertEqual(len(self.submissions),2)
+
+    def test_cancel_requires_laptop_admin_csrf_and_waits_for_open_printer_dialog(self):
+        person=self.create_person();key=self.start_job([person])
+        url='/event-registration/admin/print/jobs/'+key+'/cancel'
+        self.assertEqual(self.client.post(url,headers=self.headers).status_code,400)
+        self.assertEqual(self.client.post(url,data=dict(confirm='yes')).status_code,400)
+        self.assertEqual(core.app.test_client().post(url,headers=self.headers,data=dict(confirm='yes')).status_code,403)
+        self.assertEqual(self.client.post(url,headers=self.headers,data=dict(confirm='yes'),environ_base={'REMOTE_ADDR':'192.168.137.2'}).status_code,403)
+        core._active_print_jobs.add(key)
+        try:
+            self.assertEqual(self.client.post(url,headers=self.headers,data=dict(confirm='yes')).status_code,409)
+            self.assertEqual(len(self.jobs()),1)
+        finally:core._active_print_jobs.discard(key)
+        self.assertEqual(self.client.post(url,headers=self.headers,data=dict(confirm='yes')).status_code,200)
+        self.assertEqual(self.jobs(),[])
 
 
 class WebsiteExchangeTests(RegistrationFixture):
@@ -338,6 +476,48 @@ class WebsiteExchangeTests(RegistrationFixture):
             self.assertEqual(applied.status_code,200,applied.data)
             self.assertEqual(applied.json['unchanged'],1)
         self.assertEqual(self.db_person(person['key'])['key'],person['key'])
+
+    def test_transfer_progress_reports_real_counts_names_and_local_polling_only(self):
+        first=self.create_person(name='Progress Alice');second=self.create_person(name='Progress Bob')
+        headers=self.csrf(admin=True);token=uuid.uuid4().hex
+        observer=core.app.test_client();observer_headers=self.csrf(observer,admin=True)
+        observations=[]
+        def transport(method,url,**kwargs):
+            if url.endswith('/records'):
+                progress=observer.get('/offline/sync/progress/'+token,headers=observer_headers)
+                self.assertEqual(progress.status_code,200,progress.data);observations.append(progress.json)
+            return self.transport(method,url,**kwargs)
+        with patch('app.requests.request',side_effect=transport):
+            preview=self.client.post('/offline/sync/upload/prepare',headers=headers,data=dict(event_id=self.event_id))
+            result=self.client.post('/offline/sync/upload/run',headers=headers,
+                data=dict(batch=preview.json['batch'],confirm='yes',progress_token=token))
+            self.assertEqual(result.json['acknowledged'],2,result.json)
+            self.assertEqual([item['completed'] for item in observations],[0,1])
+            self.assertEqual({item['current_name'] for item in observations},{first['name'],second['name']})
+            count=len(self.calls)
+            final=self.client.get('/offline/sync/progress/'+token,headers=headers).json
+            self.assertEqual(len(self.calls),count)
+            self.assertEqual((final['completed'],final['total'],final['done']),(2,2,True))
+            self.assertEqual([entry['outcome'] for entry in final['recent']],['Acknowledged by website']*2)
+            download_token=uuid.uuid4().hex
+            downloaded=self.client.post('/offline/sync/download/prepare',headers=headers,data=dict(progress_token=download_token))
+            self.assertEqual(downloaded.status_code,200,downloaded.data)
+            progress=self.client.get('/offline/sync/progress/'+download_token,headers=headers).json
+            self.assertEqual((progress['completed'],progress['total']),(2,2))
+            self.assertEqual({item['name'] for item in progress['recent']},{first['name'],second['name']})
+        self.assertEqual(self.client.get('/offline/sync/progress/'+token,headers=headers,environ_base={'REMOTE_ADDR':'192.168.137.2'}).status_code,403)
+        with observer.session_transaction() as state:state['event_csrf']='different-session'
+        self.assertEqual(observer.get('/offline/sync/progress/'+token,headers={'X-CSRF-Token':'different-session'}).status_code,404)
+
+    def test_transfer_failure_does_not_invent_completed_progress(self):
+        self.create_person(name='Failed upload')
+        headers=self.csrf(admin=True);token=uuid.uuid4().hex
+        with patch('app.requests.request',side_effect=requests.Timeout('Temporary failure')):
+            result=self.client.post('/offline/sync/download/prepare',headers=headers,data=dict(progress_token=token))
+            self.assertEqual(result.status_code,503)
+        progress=self.client.get('/offline/sync/progress/'+token,headers=headers).json
+        self.assertTrue(progress['failed']);self.assertTrue(progress['done'])
+        self.assertEqual(progress['completed'],0);self.assertIsNone(progress['total'])
 
     def test_lost_upload_acknowledgement_retries_without_duplicate_registration(self):
         person=self.create_person()
@@ -538,6 +718,36 @@ class DesktopTests(RegistrationFixture):
         self.assertNotIn('id="eventSettingsButton"',phone.text)
         self.assertEqual(self.desktop.get('/_desktop/state',base_url='http://evil.example:9090').status_code,403)
         self.assertEqual(self.desktop.get('/_desktop/state',base_url=self.base,environ_overrides={'REMOTE_ADDR':'192.168.137.2'}).status_code,403)
+
+    def test_app_update_controls_are_manual_authenticated_and_laptop_only(self):
+        with patch.object(self.host.updater,'check') as check,patch.object(self.host.updater,'download') as download:
+            self.assertEqual(self.desktop_post('updates/check').status_code,403)
+            self.unlock()
+            for _ in range(3):
+                state=self.desktop.get('/_desktop/state',base_url=self.base)
+                self.assertEqual(state.json['app_version'],launcher.APP_VERSION)
+            self.assertIn('id="checkAppUpdates"',self.desktop.get('/_desktop/',base_url=self.base).text)
+            check.assert_not_called();download.assert_not_called()
+            self.assertEqual(self.desktop.post('/_desktop/updates/check',base_url=self.base,json={}).status_code,403)
+            self.assertEqual(self.desktop_post('updates/check',environ_overrides={'REMOTE_ADDR':'192.168.137.2'}).status_code,403)
+            self.assertEqual(self.desktop_post('updates/check').status_code,200);check.assert_called_once()
+            self.assertEqual(self.desktop_post('updates/download').status_code,200);download.assert_called_once()
+
+    def test_app_install_requires_confirmation_and_finishing_prints_and_transfers(self):
+        self.unlock()
+        with patch.object(self.host.updater,'install') as install,patch('launcher.sys.frozen',True,create=True):
+            self.assertEqual(self.desktop_post('updates/install').status_code,400)
+            self.host.busy=True
+            self.assertEqual(self.desktop_post('updates/install',dict(confirm='yes')).status_code,400)
+            self.host.busy=False
+            core._active_print_jobs.add('temporary-update-guard')
+            try:self.assertEqual(self.desktop_post('updates/install',dict(confirm='yes')).status_code,400)
+            finally:core._active_print_jobs.discard('temporary-update-guard')
+            with core._transfer_lock:
+                self.assertEqual(self.desktop_post('updates/install',dict(confirm='yes')).status_code,400)
+            install.assert_not_called()
+            self.assertEqual(self.desktop_post('updates/install',dict(confirm='yes')).status_code,200)
+            install.assert_called_once()
 
     def test_connected_devices_use_hotspot_associations_and_protect_names(self):
         settings=core.load_settings();settings.update(phone_network_mode='laptop-hotspot',phone_network_priority='wifi-first-v1');core.save_settings(settings)

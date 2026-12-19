@@ -24,8 +24,17 @@ python -m venv .venv
 Then use `Install.cmd`, or run `Run from source.cmd` to develop without building.
 Microsoft WebView2 Runtime must be installed on the laptop.
 
+To send the software to another Windows 10/11 x64 laptop, share just
+**`dist\IOWO Offline Registration Setup 0.3.0.exe`**. This setup wizard installs the
+application, Desktop and Start Menu shortcuts, and Windows Apps uninstall support.
+It includes Microsoft's offline WebView2 installer and installs the runtime only
+if missing. Python and a separate runtime download are not needed. No attendee
+records, passwords, laptop settings or certificates from this laptop are included.
+The recipient creates their own software password and signs into the website's
+event-admin account for the first event download; that step needs internet access.
+
 - **Run immediately:** open `Start IOWO Offline Registration.cmd` or
-  `dist\IOWO Offline Registration 0.2.6.exe`.
+  `dist\IOWO Offline Registration 0.3.0.exe`.
 - **Install for your Windows user:** double-click `Install.cmd`. It copies the
   executable into your user Programs folder and creates Desktop/Start Menu
   shortcuts. Administrator installation rights and a separate Python installation
@@ -43,6 +52,20 @@ change Windows network settings until you run the application and use its setup
 controls. All Wi-Fi is the recommended first option and default preparation
 method. It uses the laptop's connected Wi-Fi without enabling Mobile Hotspot.
 After this update, a later deliberate network choice remains saved.
+
+## App updates
+
+Open **App updates** in the laptop sidebar. Choose **Check for updates**, review
+the new version and release notes, then **Download update**. After verification,
+choose **Install and restart** when registration and printing are finished.
+Downloads show progress and can be cancelled. Installation creates a local
+recovery backup and keeps attendee records, website authorization and settings.
+Checks, downloads and installation are manual; opening the app never checks online.
+
+Install the full 0.3.0 setup once on older laptops to add this feature. Later
+releases use the smaller in-app update package. Until a stable public release is
+published, the app reports that no public application updates are available.
+See [UPDATES.md](UPDATES.md) for release publishing and recovery details.
 
 ## First opening
 
@@ -136,7 +159,9 @@ devices before the event; ignoring a browser certificate warning is not a
 substitute for properly trusting the certificate.
 
 Admins on laptop and phones use the existing **All actions / Payment only /
-Print only / Release only** selector. Online exchange and recovery controls are
+Print only / Release only** selector. Each specific action shows only delegates
+still needing that step (unpaid, physical print unconfirmed, or unreleased).
+Online exchange and recovery controls are
 restricted to the laptop's loopback connection. Six phones fit within the
 previously tested eight-client hotspot limit; check the actual available limit.
 
@@ -154,12 +179,37 @@ select-all/partial/disabled states follow the current search, area and stage fil
 A live physical-print confirmation removes that delegate from bulk selection.
 Downloading an ID alone does not make it physically printed.
 
-Use the existing manual print dialog inside the application for 100 × 148 mm ID fronts. Downloads,
-opening a print dialog and sharing never confirm physical printing. Confirm which
-IDs physically printed. Release requires payment and physical-print confirmation,
-and an explicit handover confirmation. No automatic print queue was added.
+In the desktop software, choose an installed Windows printer beside **Print selected**,
+then configure its paper and quality settings in the Windows print dialog and choose
+Print. **Print jobs** keeps separate batches grouped by the actual printer selected
+in that dialog. The dialog runs separately so the workspace stays usable. You can
+send another batch to a different printer while the previous printer works.
+
+Check the IDs that physically printed in each job and choose **Mark selected as printed**.
+**Reprint remaining IDs** saves checked successes first, then opens settings for a new
+batch of the remaining IDs on the selected printer. Reprints have their own checklists,
+even when an earlier physical print was already confirmed. Job history is saved in
+the runtime database; interrupted submissions are never replayed automatically.
+**Cancel print**, beside **Reprint remaining IDs**, removes the entire batch from
+Print jobs. Attendee records and already saved physical-print confirmations stay
+intact. Finish or cancel any open printer settings dialog first. Pages already
+submitted to Windows may still print; stop those in the Windows printer queue.
+The existing ID renderer now prints at **93 × 143 mm**, leaving 3.5 mm on each side
+inside a centered 100 × 150 mm laminating film. Use actual size / 100% scaling.
+Browser/phone
+printing keeps its existing manual dialog workflow. Downloads, sending a print job
+and sharing never confirm physical printing. Release still requires payment,
+physical-print confirmation and an explicit handover confirmation.
 
 ## Manual website synchronization
+
+Download and upload controls in Admin and Sync & backups show live, local progress:
+the current stage, actual processed/total registration counts, the current delegate
+name and the latest 100 activity entries. Upload entries distinguish website
+acknowledgements, failures and conflicts. While the initial snapshot is being
+requested, the bar is indeterminate until a real record total is known. Percentages
+describe the current stage's processed records, not elapsed time or network bytes.
+Progress polling reads laptop memory only and never initiates a website transfer.
 
 The website registration API was deployed to Contabo on 15 November 2026,
 commit f68d1a6. The laptop communicates with that API, never directly with
@@ -238,7 +288,17 @@ that never reached the laptop still needs resubmission from its phone.
 .venv\Scripts\python launcher.py --self-test --report self-test-source.json
 .venv\Scripts\python launcher.py --preview
 .venv\Scripts\python -m PyInstaller IOWO-Offline.spec
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File Build-Installer.ps1
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File Test-Installer.ps1
 ```
+
+`Build-Installer.ps1` downloads a pinned portable NSIS compiler and the signed
+Microsoft x64 WebView2 standalone installer into `build` on its first run. It
+creates the shareable setup EXE, a SHA-256 file, and `build/installer-build.json`.
+Later builds reuse those prerequisites. Use `-RebuildApp` when application source
+has changed. `Test-Installer.ps1` compiles a separate test product with isolated
+shortcuts/registry entries and exercises install, upgrade and uninstall using a
+temporary application folder; it never uses the live registration database.
 
 The self-test uses temporary data and verified loopback TLS. It never enables the
 hotspot, trusts certificates, changes the firewall or contacts the website.

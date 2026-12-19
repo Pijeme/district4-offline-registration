@@ -1,8 +1,29 @@
 # Agreed implementation
 
-Version 0.2.6 embeds the existing Flask registration/admin screens in a WebView2
+Version 0.3.0 embeds the existing Flask registration/admin screens in a WebView2
 Windows application. The laptop does not open an external browser. Only phones
 use browser access. The former Tk interface remains for historical preview checks.
+
+Desktop printing now uses explicit native printer selection and a separate Windows
+print-settings process. The administrator's Print action starts one immutable
+batch; it is saved in offline_print_jobs and displayed in the Print jobs tab,
+grouped by the printer actually selected in the dialog. Each retry/reprint is a
+separate attempt and requires its own physical confirmation. Interrupted jobs are
+shown for manual review and never replayed. Temporary rendered pages stay under
+the runtime data folder and are removed after submission or cancellation.
+
+Cancel print removes a complete tracked batch, preserving attendee/payment/print
+and release statuses. It waits for any open native print dialog to finish before
+removing a batch; already spooled pages are controlled in the Windows queue.
+ID output is 93 x 143 mm across the native drawing bounds, browser print layout
+and PNG DPI metadata. Native paper units round upwards without changing the exact
+artwork bounds. The existing ID composition and registration workflow are reused.
+
+Manual transfer endpoints publish per-request local progress tokens. The shared
+Admin/settings controls poll local status only, showing verified record counts,
+current names and up to 100 recent activity entries. Snapshots with unknown totals
+use indeterminate progress. Action filters also exclude delegates whose selected
+payment, physical printing or release step is already confirmed.
 
 The software requires a six-letter password with Show/Hide controls. Existing
 passwords must be entered before they can be replaced during upgrade. Guided

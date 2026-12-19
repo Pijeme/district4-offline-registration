@@ -25,6 +25,7 @@ import threading
 import time
 import uuid
 import webbrowser
+import app_updates
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -34,6 +35,7 @@ from PIL import Image, ImageTk
 
 ROOT = Path(getattr(sys, '_MEIPASS', Path(__file__).resolve().parent))
 TITLE = 'IOWO District 4 · Offline Registration'
+APP_VERSION='0.3.0'
 
 
 def local_health(url,ca_file):
@@ -63,6 +65,19 @@ def windows_info(action='Inspect', **options):
         return json.loads(result.stdout.strip().lstrip('\ufeff'))
     except ValueError:
         return dict(ok=False,error='Windows returned an unreadable hotspot status. Retry or open hotspot settings.',addresses=[])
+
+
+def windows_print_job(payload, directory):
+    """Show printer settings in a separate desktop process, then spool this batch."""
+    if os.name!='nt':return dict(ok=False,error='Native printing requires Windows.')
+    request_path=Path(directory)/'request.json'
+    request_path.write_text(json.dumps(payload,ensure_ascii=False),encoding='utf-8')
+    result=subprocess.run(['powershell.exe','-NoProfile','-STA','-ExecutionPolicy','Bypass',
+        '-File',str(ROOT/'windows_print.ps1'),'-RequestPath',str(request_path)],
+        capture_output=True,text=True,encoding='utf-8',errors='replace',creationflags=subprocess.CREATE_NO_WINDOW)
+    # No timeout/retry: a slow driver must never cause duplicate submission.
+    try:return json.loads(result.stdout.strip().lstrip('\ufeff'))
+    except ValueError:return dict(ok=False,error='Windows did not confirm submission. Check the printer before retrying.')
 
 
 def ensure_certificates(data_dir, addresses):
@@ -794,6 +809,8 @@ class DesktopHost:
     """
     def __init__(self, core, *, testing=False):
         self.core=core
+        if os.name=='nt':
+            core.app.config.update(NATIVE_PRINT_HANDLER=windows_print_job,PRINTER_LIST_HANDLER=lambda:windows_info('Printers'))
         self.testing=testing
         self.window=None
         self.servers={}
@@ -810,6 +827,7 @@ class DesktopHost:
         self.attempts=[]
         self.state=dict(progress=0,message='Preparing local storage…',checks=[],error='',
                         server_ready=False,hotspot_ready=False,phone_ready=False,firewall_ready=False,printer_ready=False)
+        self.updater=app_updates.AppUpdater(core.data_path(),APP_VERSION)
         self.desktop=self.make_desktop_application()
 
     def password_revision(self):
@@ -931,7 +949,7 @@ class DesktopHost:
 
     def launch_task(self, operation):
         with self.guard:
-            if self.busy:return False
+            if self.busy or self.updater.snapshot()['status'] in ('preparing_install','installing'):return False
             self.busy=True
             self.state['error']=''
         def work():
@@ -1058,6 +1076,7 @@ class DesktopHost:
     def snapshot(self):
         with self.guard:
             result=dict(self.state,busy=self.busy,connected_devices=dict(self.connected_devices))
+        result.update(app_version=APP_VERSION,app_update=self.updater.snapshot())
         settings=self.core.load_settings()
         result.update(password_configured=bool(settings.get('admin_password_hash')),
                       password_ready=settings.get('admin_password_policy')=='six-letters-v1',
@@ -1179,6 +1198,21 @@ class DesktopHost:
             if not self.launch_task(download):raise ValueError('Wait for the current preparation step to finish.')
             return jsonify(ok=True)
 
+        @application.post('/_desktop/updates/<action>')
+        def app_update_action(action):
+            # Every network action is an authenticated administrator POST.
+            if action=='check':self.updater.check()
+            elif action=='download':self.updater.download()
+            elif action=='cancel':self.updater.cancel()
+            elif action=='install':
+                if (request.get_json() or {}).get('confirm')!='yes':raise ValueError('Confirm installation after finishing registration and printing.')
+                if self.busy or self.core._active_print_jobs or self.core._transfer_lock.locked():
+                    raise ValueError('Finish the current preparation, print dialog or website transfer before installing.')
+                if not getattr(sys,'frozen',False):raise ValueError('Install updates from the installed application, rather than a source-code session.')
+                self.updater.install(self.start_update_handoff)
+            else:abort(404)
+            return jsonify(ok=True)
+
         @application.post('/_desktop/lock')
         @application.post('/_desktop/lock-workspace')
         def lock():
@@ -1287,12 +1321,44 @@ class DesktopHost:
         return application
 
     def stop(self):
+        self.updater.cancel_event.set()
         self.client_stop.set()
         if self.client_thread:self.client_thread.join(timeout=.2)
         for server in self.servers.values():server.stop()
         if hasattr(self,'desktop_server'):self.desktop_server.stop()
         if self.lock_handle:self.lock_handle.close();self.lock_handle=None
         self.core.app.config.pop('REGISTRATION_SETUP_CHECK',None)
+
+    def start_update_handoff(self, installer, release):
+        """Back up locally and hand off before closing; no registration data is uploaded."""
+        import shutil
+        if self.busy or self.core._active_print_jobs or self.core._transfer_lock.locked():
+            raise ValueError('A print or transfer started while preparing the update. Finish it, then try again.')
+        executable=Path(sys.executable).resolve()
+        if executable.name!='IOWO Offline Registration '+APP_VERSION+'.exe':
+            raise ValueError('Use the installed Desktop application to install an update.')
+        import winreg
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER,r'Software\IOWO Offline Registration') as key:
+                installed=winreg.QueryValueEx(key,'InstallDir')[0]
+        except OSError:raise ValueError('Install this application using its setup file before using in-app installation.') from None
+        if Path(installed).resolve()!=executable.parent:
+            raise ValueError('Use your installed Desktop shortcut to install application updates.')
+        with self.core.app.app_context():backup=self.core.create_backup()
+        app_updates.verify_installer(installer,release)
+        directory=Path(self.core.data_path('updates'))/('handoff-'+uuid.uuid4().hex)
+        directory.mkdir(parents=True)
+        helper=directory/'Start-AppUpdate.ps1'
+        shutil.copyfile(ROOT/'Start-AppUpdate.ps1',helper)
+        request_path=directory/'request.json'
+        request_path.write_text(json.dumps(dict(pid=os.getpid(),current_version=APP_VERSION,version=release['version'],
+            install_dir=str(executable.parent),current_exe=str(executable),installer=str(Path(installer).resolve()),
+            size=release['size'],sha256=release['sha256'],data_backup=str(backup))),encoding='utf-8')
+        subprocess.Popen(['powershell.exe','-NoProfile','-ExecutionPolicy','Bypass','-File',str(helper),'-RequestFile',str(request_path)],
+            creationflags=subprocess.CREATE_NO_WINDOW,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+        if self.window:
+            self.window.confirm_close=False
+            self.window.destroy()
 
 
 def run_desktop(args):
@@ -1327,6 +1393,10 @@ def desktop_smoke_test(host,report):
     original_request=host.core.website_request
     original_inspect=host.inspect_networks
     original_prepare=host.prepare_phones
+    original_printers=host.core.app.config.get('PRINTER_LIST_HANDLER')
+    original_print=host.core.app.config.get('NATIVE_PRINT_HANDLER')
+    test_print_sizes=[]
+    update_requests=[]
     manual_requests=[]
     def offline_website(*args,**kwargs):
         manual_requests.append(args)
@@ -1358,6 +1428,7 @@ def desktop_smoke_test(host,report):
                 (str(number)*32,event_id,number,'PRINT TEST '+str(number),'1990-01-01','1','Test church','','',filename,
                  host.core.utc_now_iso(),host.core.utc_now_iso(),printed))
         host.core.get_db().execute('UPDATE registration_events SET next_number=3 WHERE id=?',(event_id,))
+        host.core.get_db().execute('UPDATE event_attendees SET paid=1 WHERE event_id=? AND number=1',(event_id,))
         host.core.get_db().commit()
         settings=host.core.load_settings();settings.update(website_event_key=event['key'],website_token='1'*64)
         host.core.save_settings(settings)
@@ -1371,6 +1442,32 @@ def desktop_smoke_test(host,report):
         host.state.update(server_ready=True,progress=100,message='Temporary embedded interface test')
         host.core.setup_website_event=fake_website;webbrowser.open=forbidden
         host.core.website_request=offline_website
+        host.core.app.config['PRINTER_LIST_HANDLER']=lambda:dict(ok=True,printers=[dict(Name='Test Printer A',Default=True),dict(Name='Test Printer B')])
+        def fake_print(payload,directory):
+            test_print_sizes.append((payload.get('width_mm'),payload.get('height_mm')))
+            return dict(ok=True,printer=payload['printer'])
+        host.core.app.config['NATIVE_PRINT_HANDLER']=fake_print
+        update_bytes=b'MZ'+b'synthetic-update-installer-'*200
+        update_version='0.3.1'
+        class UpdateResponse:
+            status_code=200
+            headers={}
+            def __init__(self,content):self.content=content
+            def __enter__(self):return self
+            def __exit__(self,*args):pass
+            def close(self):pass
+            def raise_for_status(self):pass
+            def iter_content(self,size):
+                for offset in range(0,len(self.content),1024):yield self.content[offset:offset+1024]
+        def fake_update_request(url,**kwargs):
+            update_requests.append(url)
+            if url==app_updates.LATEST_URL:
+                return UpdateResponse(json.dumps(dict(tag_name='v'+update_version,draft=False,prerelease=False,
+                    body='<b>Test update notes remain plain text</b>',assets=[dict(name=app_updates.UPDATE_ASSET,
+                    browser_download_url=app_updates.RELEASES_URL+'/download/v'+update_version+'/'+app_updates.UPDATE_ASSET,
+                    size=len(update_bytes),digest='sha256:'+hashlib.sha256(update_bytes).hexdigest())])).encode())
+            return UpdateResponse(update_bytes)
+        host.updater.request=fake_update_request
         def fake_networks():
             host.network_interfaces=[dict(IPAddress='192.168.1.20',InterfaceAlias='Test Wi-Fi',InterfaceGuid='test-wifi',kind='wifi'),
                                      dict(IPAddress='192.168.50.20',InterfaceAlias='Other Wi-Fi',InterfaceGuid='other-wifi',kind='wifi'),
@@ -1440,17 +1537,46 @@ def desktop_smoke_test(host,report):
                "document.getElementById('adminFrame').contentDocument.querySelectorAll('.event-print-select:checked').length===1")
         result['bulk_print_excludes_printed']=window.evaluate_js("(()=>{const d=document.getElementById('adminFrame').contentDocument;const printed=d.querySelector('[data-printed=\"1\"] .event-print-select');return printed.disabled&&!printed.checked&&d.getElementById('eventPrintSelectAll').checked&&d.getElementById('eventPrintSelectionCount').textContent==='1 ID selected';})()")
         window.evaluate_js("document.getElementById('adminFrame').contentDocument.getElementById('eventPrintSelectAll').click()")
+        # Each action view filters by the remaining work as well as its columns.
+        for mode,field in [('payment','paid'),('print','printed'),('release','released')]:
+            window.evaluate_js("(()=>{const d=document.getElementById('adminFrame').contentDocument,s=d.getElementById('eventAdminView');s.value='"+mode+"';s.dispatchEvent(new Event('change'));})()")
+            result['pending_'+mode+'_filter']=window.evaluate_js("(()=>{const d=document.getElementById('adminFrame').contentDocument,rows=[...d.querySelectorAll('[data-attendee-row]')];return rows.every(row=>row.hidden===(row.dataset['"+field+"']==='1'))&&d.querySelectorAll('[data-attendee-row]:not([hidden])').length>0;})()")
+        window.evaluate_js("(()=>{const d=document.getElementById('adminFrame').contentDocument,s=d.getElementById('eventAdminView');s.value='all';s.dispatchEvent(new Event('change'));})()")
+        action("document.getElementById('adminFrame').contentDocument.getElementById('eventPrintJobsTab').click()",
+               "!document.getElementById('adminFrame').contentDocument.getElementById('eventPrintJobsPanel').hidden")
+        result['print_jobs_tab']=window.evaluate_js("(()=>{const d=document.getElementById('adminFrame').contentDocument,jobs=d.getElementById('eventPrintJobsTab');return d.querySelector('.event-roster-wrap').hidden&&!d.getElementById('eventPrintResultsDialog')&&jobs.previousElementSibling===d.getElementById('eventPrintSelected')&&jobs.parentElement.classList.contains('event-bulk-print')&&jobs.getClientRects().length>0&&jobs.getAttribute('aria-pressed')==='true';})()")
+        window.evaluate_js("document.getElementById('adminFrame').contentDocument.getElementById('eventProcessingTab').click()")
+        wait_for("document.getElementById('adminFrame').contentDocument.querySelector('[data-printer-select]').value==='Test Printer A'")
+        action("document.getElementById('adminFrame').contentDocument.querySelector('[data-key=\"22222222222222222222222222222222\"] .event-print-link').click()",
+               "document.getElementById('adminFrame').contentDocument.querySelectorAll('.event-print-job').length===1 && document.getElementById('adminFrame').contentDocument.getElementById('eventPrintJobsList').textContent.includes('Awaiting physical print confirmation')")
+        window.evaluate_js("(()=>{const d=document.getElementById('adminFrame').contentDocument,s=d.querySelector('[data-printer-select]');s.value='Test Printer B';s.dispatchEvent(new Event('change'));})()")
+        action("document.getElementById('adminFrame').contentDocument.querySelector('[data-key=\"22222222222222222222222222222222\"] .event-print-link').click()",
+               "(()=>{const d=document.getElementById('adminFrame').contentDocument;return d.querySelectorAll('.event-printer-group').length===2&&d.querySelectorAll('.event-print-job').length===2&&[...d.querySelectorAll('.event-print-job summary')].every(node=>node.textContent.includes('Awaiting physical print confirmation'));})()")
+        result['multiple_printer_jobs_nonmodal']=window.evaluate_js("(()=>{const d=document.getElementById('adminFrame').contentDocument;return !d.querySelector('dialog[open]')&&!d.getElementById('eventRefresh').disabled&&d.getElementById('eventPrintJobsList').textContent.includes('Test Printer A')&&d.getElementById('eventPrintJobsList').textContent.includes('Test Printer B');})()")
+        window.evaluate_js("document.getElementById('adminFrame').contentDocument.getElementById('eventPrintJobsTab').click()")
+        action("(()=>{const d=document.getElementById('adminFrame').contentDocument,j=d.querySelector('.event-print-job'),c=j.querySelector('input');c.click();j.querySelector('button').click();})()",
+               "document.getElementById('adminFrame').contentDocument.getElementById('eventPrintJobsList').textContent.includes('Physical prints confirmed')")
+        result['job_physical_confirmation']=True
+        result['id_print_size']=bool(test_print_sizes) and all(size==(93,143) for size in test_print_sizes)
+        result['cancel_print_beside_retry']=window.evaluate_js("(()=>{const d=document.getElementById('adminFrame').contentDocument,c=[...d.querySelectorAll('[data-cancel-print]')].find(button=>button.previousElementSibling?.textContent.startsWith('Reprint remaining IDs'));return !!c;})()")
+        action("(()=>{const d=document.getElementById('adminFrame').contentDocument,c=[...d.querySelectorAll('[data-cancel-print]')].find(button=>button.previousElementSibling?.textContent.startsWith('Reprint remaining IDs'));c.click();})()",
+               "document.getElementById('adminFrame').contentDocument.querySelectorAll('.event-print-job').length===1")
+        result['cancel_print_removes_batch']=window.evaluate_js("(()=>{const d=document.getElementById('adminFrame').contentDocument;return d.querySelectorAll('[data-attendee-row]').length===2&&d.getElementById('eventPrintJobsList').textContent.includes('Physical prints confirmed')&&!d.querySelector('dialog[open]');})()")
+        window.evaluate_js("document.getElementById('adminFrame').contentDocument.getElementById('eventProcessingTab').click()")
         result['event_controls_removed']=window.evaluate_js("!document.getElementById('adminFrame').contentDocument.querySelector('#eventCreateButton,#eventEditButton,#eventAdminSelect,#eventConfigForm')")
         action("document.getElementById('adminFrame').contentDocument.getElementById('eventSettingsButton').click()","document.getElementById('adminFrame').contentDocument.getElementById('eventSettingsDialog').open")
         result['existing_admin_settings']=True
+        result['printer_settings_selection']=window.evaluate_js("[...document.getElementById('adminFrame').contentDocument.querySelectorAll('[data-printer-select]')].every(select=>select.value==='Test Printer B')")
         window.evaluate_js("document.getElementById('adminFrame').contentDocument.getElementById('eventSettingsDialog').close()")
         action("document.getElementById('adminFrame').contentDocument.querySelector('[data-transfer=upload]').click()",
                "!!document.getElementById('adminFrame').contentDocument.querySelector('#websiteTransferDialog[open] #uploadPreview:not([hidden])')")
         result['admin_upload_preview']=window.evaluate_js("(()=>{const d=document.getElementById('adminFrame').contentDocument;return d.querySelectorAll('#uploadRows tr').length===2&&!d.getElementById('confirmUpload').disabled&&d.getElementById('downloadTransfer').hidden;})()") and not manual_requests
+        result['admin_transfer_progress']=window.evaluate_js("(()=>{const d=document.getElementById('adminFrame').contentDocument;return !d.getElementById('uploadProgressPanel').hidden&&d.getElementById('uploadProgress').value===100&&d.getElementById('uploadProgressNames').textContent.includes('PRINT TEST 2');})()")
         window.evaluate_js("document.getElementById('adminFrame').contentDocument.getElementById('websiteTransferClose').click()")
         action("document.getElementById('adminFrame').contentDocument.querySelector('[data-transfer=download]').click()",
                "document.getElementById('adminFrame').contentDocument.getElementById('controlStatus').textContent.includes('Simulated website unavailable')")
         result['admin_download_manual_failure']=len(manual_requests)==1 and window.evaluate_js("document.getElementById('adminFrame').contentDocument.getElementById('downloadPreview').hidden")
+        result['download_failure_progress']=window.evaluate_js("(()=>{const d=document.getElementById('adminFrame').contentDocument;return !d.getElementById('downloadProgressPanel').hidden&&d.getElementById('downloadProgress').value===0&&d.getElementById('downloadProgressStage').textContent.includes('stopped');})()")
         window.evaluate_js("document.getElementById('adminFrame').contentDocument.getElementById('websiteTransferClose').click()")
         action("document.querySelector('[data-page=phones]').click();document.querySelector('[data-network-mode=wifi]').click()",
                "!document.getElementById('phoneCodes').hidden&&document.getElementById('registrationAddress').textContent==='https://192.168.1.20:5443/'")
@@ -1475,6 +1601,20 @@ def desktop_smoke_test(host,report):
         action("document.querySelector('[data-page=sync]').click()","!!document.getElementById('adminFrame').contentDocument?.querySelector('.control-shell')")
         result['sync_embedded']=True
         result['sync_event_choices_removed']=window.evaluate_js("!document.getElementById('adminFrame').contentDocument.querySelector('#remoteEvent,#linkEventForm,[data-activate-event]')")
+        action("document.getElementById('adminFrame').contentDocument.getElementById('uploadForm').requestSubmit()",
+               "!document.getElementById('adminFrame').contentDocument.getElementById('uploadPreview').hidden")
+        result['settings_transfer_progress']=window.evaluate_js("(()=>{const d=document.getElementById('adminFrame').contentDocument;return !d.getElementById('uploadProgressPanel').hidden&&d.getElementById('uploadProgress').value===100&&d.getElementById('uploadProgressNames').textContent.includes('PRINT TEST 2');})()")
+        action("document.querySelector('[data-page=updates]').click()","!document.getElementById('updatesPage').hidden")
+        result['app_updates_manual_only']=not update_requests
+        result['app_update_current_version']=window.evaluate_js("document.getElementById('appCurrentVersion').textContent==="+json.dumps(APP_VERSION))
+        action("document.getElementById('checkAppUpdates').click()","!document.getElementById('downloadAppUpdate').hidden")
+        result['app_update_release_notes_plain_text']=window.evaluate_js("document.getElementById('appUpdateNotesText').textContent==='<b>Test update notes remain plain text</b>'&&!document.querySelector('#appUpdateNotesText b')")
+        result['app_update_download_is_separate']=len(update_requests)==1
+        action("document.getElementById('downloadAppUpdate').click()","!document.getElementById('installAppUpdate').hidden")
+        result['app_update_verified_ready']=len(update_requests)==2 and host.updater.snapshot()['status']=='ready' and window.evaluate_js("document.getElementById('appUpdateProgress').value===100")
+        # The synthetic installer is never executed. User-declined install is a no-op.
+        window.evaluate_js("window.confirm=()=>false;document.getElementById('installAppUpdate').click()")
+        result['app_update_install_declined']=host.updater.snapshot()['status']=='ready' and not list((Path(host.core.data_path())/'updates').glob('handoff-*'))
         remembered_setup=host.core.load_settings()['desktop_setup']
         old_csrf=window.evaluate_js("document.querySelector('meta[name=desktop-csrf]').content")
         window.evaluate_js("document.getElementById('lockSoftware').click()")
@@ -1491,6 +1631,8 @@ def desktop_smoke_test(host,report):
     finally:
         webbrowser.open=original_browser;host.core.setup_website_event=original_setup
         host.core.website_request=original_request;host.inspect_networks=original_inspect
+        host.core.app.config['PRINTER_LIST_HANDLER']=original_printers
+        host.core.app.config['NATIVE_PRINT_HANDLER']=original_print
         host.prepare_phones=original_prepare
         Path(report).write_text(json.dumps(result,indent=2),encoding='utf-8');window.destroy()
 
@@ -1561,7 +1703,11 @@ def main():
     parser.add_argument('--self-test',action='store_true')
     parser.add_argument('--desktop-smoke-test',action='store_true',help='Test the actual embedded window with temporary data only.')
     parser.add_argument('--report',default='self-test.json')
+    parser.add_argument('--version-report',help=argparse.SUPPRESS)
     args=parser.parse_args()
+    if args.version_report:
+        Path(args.version_report).write_text(json.dumps(dict(version=APP_VERSION)),encoding='utf-8')
+        return
     smoke_directory=None
     if args.desktop_smoke_test:
         smoke_directory=tempfile.TemporaryDirectory(prefix='iowo-desktop-smoke-')

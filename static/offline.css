@@ -3,3 +3,5 @@
 
 /* Show the artwork above its pictured loading strip on the welcome page. */
 .welcome-art{background-size:auto 155%;background-position:center top}
+/* Shared manual-transfer feedback in Admin and laptop settings. */
+.transfer-progress{margin:18px 0;padding:16px;border:1px solid #cad9ec;border-radius:10px;background:#f3f7fc}.transfer-progress[hidden]{display:none!important}.transfer-progress progress{display:block;width:100%;height:18px;accent-color:#2576bc}.transfer-progress p{margin:8px 0;overflow-wrap:anywhere}.transfer-progress details{margin-top:12px}.transfer-current-name{font-weight:650}.transfer-name-log{max-height:220px;overflow:auto;padding-left:24px;font-size:13px}.transfer-name-log li{padding:4px 0;overflow-wrap:anywhere}

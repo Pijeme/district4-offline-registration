@@ -42,7 +42,7 @@ DEFAULT_DATA = Path(os.environ.get('IOWO_DATA_DIR') or
 PH_TZ = timezone(timedelta(hours=8))
 CCM_BASE_URL = 'https://iowod4tool.coresite.pro/ccm'
 EVENT_TYPES = ('District Convention', 'Youth Convention')
-EVENT_PRINT_WIDTH_MM, EVENT_PRINT_HEIGHT_MM = 100, 148
+EVENT_PRINT_WIDTH_MM, EVENT_PRINT_HEIGHT_MM = 93, 143
 EVENT_HARVEST_THEME = 'The Urgent Call For The Great Harvest'
 EVENT_HARVEST_SCRIPTURE = 'Matt. 9:35–38'
 EVENT_HARVEST_TEMPLATE = 'event/harvest-convention-2026-template.png'
@@ -53,6 +53,10 @@ _initialize_lock = threading.Lock()
 _transfer_lock = threading.Lock()
 _record_locks = {}
 _record_locks_guard = threading.Lock()
+_print_dialog_lock = threading.Lock()
+_active_print_jobs = set()
+_transfer_progress = {}
+_progress_lock = threading.Lock()
 
 
 class CCMStorageError(RuntimeError):
@@ -194,6 +198,10 @@ def initialize_storage():
                 id INTEGER PRIMARY KEY, occurred_at TEXT NOT NULL, action TEXT NOT NULL,
                 ticket_key TEXT NOT NULL DEFAULT '', station TEXT NOT NULL DEFAULT '',
                 detail TEXT NOT NULL DEFAULT '');
+            CREATE TABLE IF NOT EXISTS offline_print_jobs (
+                key TEXT PRIMARY KEY, event_id INTEGER NOT NULL, printer TEXT NOT NULL,
+                state TEXT NOT NULL, items_json TEXT NOT NULL, created_at TEXT NOT NULL,
+                message TEXT NOT NULL DEFAULT '', parent_key TEXT NOT NULL DEFAULT '');
         ''')
 
         db.commit()
@@ -1212,6 +1220,38 @@ def event_print_prepare():
         return jsonify(ok=False,error='Some selected registrations changed or are unavailable. Refresh the attendee list before printing.'),409
     items = [dict(**rows[key],image_url=url_for('event_image',key=key,side='id'),
                   status_url=url_for('event_status',key=key)) for key in keys]
+    if request.form.get('native') == 'yes':
+        require_laptop()
+        handler = app.config.get('NATIVE_PRINT_HANDLER')
+        if not handler:
+            raise ValueError('Open the desktop software to select a Windows printer.')
+        printer = request.form.get('printer','').strip()
+        if not printer or len(printer)>256:
+            raise ValueError('Select a printer first.')
+        job_key = request.form.get('job_key','')
+        if not exchange.UUID.fullmatch(job_key):
+            abort(400)
+        old = get_db().execute('SELECT event_id FROM offline_print_jobs WHERE key=?',(job_key,)).fetchone()
+        if old:
+            if old['event_id']!=event_id:abort(409)
+            return jsonify(ok=True,job_key=job_key)
+        if not _print_dialog_lock.acquire(blocking=False):
+            raise ValueError('Finish or cancel the open printer settings dialog before starting another job.')
+        try:
+            event = dict(get_db().execute('SELECT * FROM registration_events WHERE id=?',(event_id,)).fetchone())
+            for item in items:
+                person = dict(get_db().execute('SELECT * FROM event_attendees WHERE key=?',(item['key'],)).fetchone())
+                item.update(confirmed=False,print_fields={field:person[field] for field in ('name','area','church','address','photo')},event_updated_at=event['updated_at'])
+            get_db().execute('INSERT INTO offline_print_jobs VALUES (?,?,?,?,?,?,?,?)',
+                (job_key,event_id,printer,'preparing',exchange.canonical(items),utc_now_iso(),'Preparing IDs and opening printer settings.',request.form.get('parent_key','')[:32]))
+            get_db().commit()
+            _active_print_jobs.add(job_key)
+            threading.Thread(target=run_print_job,args=(app,job_key,handler),daemon=True).start()
+        except Exception:
+            _active_print_jobs.discard(job_key)
+            _print_dialog_lock.release()
+            raise
+        return jsonify(ok=True,job_key=job_key)
     document = render_template_string('''<!doctype html><html><head><meta charset="utf-8"><title>Event IDs</title>
         <style>@page{size:{{ width }}mm {{ height }}mm;margin:0}
         html,body{margin:0;padding:0;width:{{ width }}mm;line-height:0}
@@ -1220,6 +1260,104 @@ def event_print_prepare():
         {% for item in items %}<img src="{{ item.image_url }}" alt="ID for {{ item.name }}">{% endfor %}</body></html>''',
         items=items,width=EVENT_PRINT_WIDTH_MM,height=EVENT_PRINT_HEIGHT_MM)
     return jsonify(ok=True,items=items,html=document,width_mm=EVENT_PRINT_WIDTH_MM,height_mm=EVENT_PRINT_HEIGHT_MM)
+
+
+def run_print_job(application, key, handler):
+    """Only an explicit administrator POST starts this worker; never replay on startup."""
+    try:
+        with application.app_context():
+            row = get_db().execute('SELECT * FROM offline_print_jobs WHERE key=?',(key,)).fetchone()
+            items = json.loads(row['items_json'])
+            event = dict(get_db().execute('SELECT * FROM registration_events WHERE id=?',(row['event_id'],)).fetchone())
+            if any(event['updated_at']!=item['event_updated_at'] for item in items):
+                raise ValueError('The event design changed during preparation. Prepare a new print job.')
+            folder = Path(data_path('print-work'));folder.mkdir(exist_ok=True)
+            with tempfile.TemporaryDirectory(prefix='job-',dir=folder) as directory:
+                paths=[]
+                for index,item in enumerate(items):
+                    person=dict(get_db().execute('SELECT * FROM event_attendees WHERE key=?',(item['key'],)).fetchone())
+                    if person['deleted_at'] or any(person[field]!=value for field,value in item['print_fields'].items()):
+                        raise ValueError('An ID changed during preparation. Prepare a new print job.')
+                    path=Path(directory)/f'{index}.png'
+                    path.write_bytes(event_render_id(event,person,event_asset_path(person['photo']).read_bytes()))
+                    paths.append(str(path))
+                result=handler(dict(printer=row['printer'],images=paths,title='IOWO IDs '+key[:8],
+                    width_mm=EVENT_PRINT_WIDTH_MM,height_mm=EVENT_PRINT_HEIGHT_MM),directory)
+                state='cancelled' if result.get('cancelled') else 'awaiting_confirmation' if result.get('ok') else 'failed'
+                message='Confirm only the physical IDs that printed successfully.' if state=='awaiting_confirmation' else result.get('error') or 'Printing cancelled. No physical printing was confirmed.'
+                get_db().execute('UPDATE offline_print_jobs SET printer=?,state=?,message=? WHERE key=?',
+                    (result.get('printer') or row['printer'],state,message,key))
+                get_db().commit()
+    except Exception as exc:
+        with application.app_context():
+            get_db().execute("UPDATE offline_print_jobs SET state='failed',message=? WHERE key=?",
+                ('Printing was not confirmed: '+str(exc)[:500]+'. Check the printer before manually retrying.',key))
+            get_db().commit()
+    finally:
+        _active_print_jobs.discard(key)
+        _print_dialog_lock.release()
+
+
+@app.get('/event-registration/admin/printers')
+def event_printers():
+    require_laptop();event_guard(admin=True)
+    provider=app.config.get('PRINTER_LIST_HANDLER')
+    if not provider:return jsonify(ok=True,native=False,printers=[])
+    result=provider()
+    if not result.get('ok'):raise ValueError(result.get('error') or 'Windows printers could not be checked.')
+    return jsonify(ok=True,native=True,printers=result.get('printers',[]))
+
+
+@app.get('/event-registration/admin/print/jobs')
+def event_print_jobs():
+    require_laptop();event_guard(admin=True)
+    jobs=[]
+    for row in get_db().execute('SELECT * FROM offline_print_jobs WHERE event_id=? ORDER BY created_at DESC,key', (request.args.get('event_id',type=int),)):
+        job=dict(row);job['items']=json.loads(job.pop('items_json'))
+        if job['state']=='preparing' and job['key'] not in _active_print_jobs:
+            job.update(state='interrupted',message='The software closed before submission was confirmed. Check the printer before retrying manually.')
+        jobs.append(job)
+    return jsonify(ok=True,jobs=jobs)
+
+
+@app.post('/event-registration/admin/print/jobs/<key>/confirm')
+def event_print_job_confirm(key):
+    require_laptop();event_guard(admin=True)
+    if request.form.get('physical_confirmed')!='yes':abort(400)
+    db=get_db();db.execute('BEGIN IMMEDIATE')
+    job=db.execute('SELECT * FROM offline_print_jobs WHERE key=?',(key,)).fetchone()
+    if not job or (job['state'] not in ('awaiting_confirmation','completed','failed') and not (job['state']=='preparing' and key not in _active_print_jobs)):abort(409)
+    items=json.loads(job['items_json']);chosen=set(request.form.getlist('keys'))
+    if not chosen or not chosen.issubset({item['key'] for item in items}):abort(400)
+    errors=[]
+    event=db.execute('SELECT updated_at FROM registration_events WHERE id=?',(job['event_id'],)).fetchone()
+    for item in items:
+        if item['key'] not in chosen or item['confirmed']:continue
+        person=db.execute('SELECT * FROM event_attendees WHERE key=? AND event_id=? AND complete=1 AND deleted_at=\'\'',(item['key'],job['event_id'])).fetchone()
+        if not person or not event or event['updated_at']!=item['event_updated_at'] or any(person[field]!=value for field,value in item['print_fields'].items()):
+            errors.append(item['name']+': ID details changed. Review and print the current ID.');continue
+        if not person['physical_printed']:
+            db.execute('UPDATE event_attendees SET physical_printed=1,printed=1,revision=revision+1,updated_at=? WHERE key=?',(utc_now_iso(),item['key']))
+        item['confirmed']=True
+    state='completed' if all(item['confirmed'] for item in items) else 'awaiting_confirmation'
+    db.execute('UPDATE offline_print_jobs SET items_json=?,state=? WHERE key=?',(exchange.canonical(items),state,key))
+    db.commit()
+    return jsonify(ok=True,errors=errors,items=items,state=state)
+
+
+@app.post('/event-registration/admin/print/jobs/<key>/cancel')
+def event_print_job_cancel(key):
+    require_laptop();event_guard(admin=True)
+    if request.form.get('confirm')!='yes':abort(400)
+    db=get_db();db.execute('BEGIN IMMEDIATE')
+    # Do not orphan an open printer dialog that can still submit this batch.
+    if key in _active_print_jobs:
+        db.rollback()
+        return jsonify(ok=False,error='Finish or cancel the open printer settings dialog, then remove this print job.'),409
+    db.execute('DELETE FROM offline_print_jobs WHERE key=?',(key,))
+    audit('print_job_cancelled',detail=key)
+    db.commit()
+    return jsonify(ok=True)
 
 
 
@@ -1534,7 +1672,71 @@ def sync_page():
                            remote_events=[], activity=activity,active=dict(active) if active else None)
 
 
+def transfer_report(stage, completed=None, total=None, name='', outcome=''):
+    token=getattr(g,'transfer_progress_token',None)
+    if not token:return
+    with _progress_lock:
+        state=_transfer_progress[token]
+        state.update(stage=stage,current_name=name,updated=time.monotonic())
+        if completed is not None:state['completed']=completed
+        if total is not None:state['total']=total
+        if outcome:
+            state['recent'].append(dict(name=name,outcome=outcome))
+            state['recent']=state['recent'][-100:]
+
+
+def transfer_records(records, stage, outcome='Processed'):
+    total=len(records)
+    transfer_report(stage,0,total)
+    for index,record in enumerate(records):
+        person=record.get('record',record)
+        name=person.get('name') or person.get('ticket_key') or 'Registration'
+        transfer_report(stage,index,total,name)
+        yield record
+        transfer_report(stage,index+1,total,name,outcome)
+
+
+def tracked_transfer(function):
+    @wraps(function)
+    def wrapped(*args,**kwargs):
+        require_laptop();event_guard(admin=True)
+        token=request.form.get('progress_token','')
+        if token:
+            if not exchange.UUID.fullmatch(token):abort(400)
+            with _progress_lock:
+                now=time.monotonic()
+                for old in list(_transfer_progress):
+                    if now-_transfer_progress[old]['updated']>3600:del _transfer_progress[old]
+                if token in _transfer_progress:abort(409)
+                if len(_transfer_progress)>=128:raise ValueError('Too many recent transfers. Wait before trying again.')
+                _transfer_progress[token]=dict(owner=session.get('event_csrf'),updated=now,stage='Preparing requested action',
+                    completed=0,total=None,current_name='',recent=[],done=False,failed=False)
+            g.transfer_progress_token=token
+        try:
+            response=function(*args,**kwargs)
+            if token:
+                with _progress_lock:
+                    _transfer_progress[token].update(done=True,failed=isinstance(response,tuple) and response[1]>=400)
+            return response
+        except Exception:
+            if token:
+                with _progress_lock:_transfer_progress[token].update(done=True,failed=True)
+            raise
+    return wrapped
+
+
+@app.get('/offline/sync/progress/<token>')
+def sync_transfer_progress(token):
+    # Local status only: polling never contacts the website or retries transfers.
+    require_laptop();event_guard(admin=True)
+    with _progress_lock:
+        state=_transfer_progress.get(token)
+        if not state or state['owner']!=session.get('event_csrf'):abort(404)
+        return jsonify(ok=True,**{key:value for key,value in state.items() if key not in ('owner','updated')})
+
+
 @app.post('/offline/sync/connect')
+@tracked_transfer
 def sync_connect():
     require_laptop()
     event_guard(admin=True)
@@ -1586,6 +1788,7 @@ def sync_link_event():
 
 
 @app.post('/offline/sync/download/prepare')
+@tracked_transfer
 def sync_download_prepare():
     require_laptop()
     event_guard(admin=True)
@@ -1599,7 +1802,7 @@ def prepare_website_download(event_key):
     if not exchange.UUID.fullmatch(event_key):
         raise ValueError('Select a website event.')
     if not _transfer_lock.acquire(blocking=False):
-        return jsonify(ok=False,error='Another manual transfer is in progress.'),409
+        raise ValueError('Another manual transfer is in progress.')
     try:
         result = response_json(website_request('GET', '/events/'+event_key+'/snapshot'))
         if result.get('protocol')!=1 or result.get('event',{}).get('key')!=event_key or not isinstance(result.get('records'),list):
@@ -1613,10 +1816,10 @@ def prepare_website_download(event_key):
             # Preserve historical website marks without inventing physical-print
             # confirmation for records created before that field existed.
             exchange.validate_record(record, event_key, strict_status=False)
-        filenames = {record['photo'] for record in result['records'] if not record.get('deleted_at')}
-        filenames.add(result['event']['background'])
-        for filename in sorted(filenames):
-            download_image(filename)
+        transfer_report('Downloading and verifying event artwork',0,None)
+        download_image(result['event']['background'])
+        for record in transfer_records(result['records'],'Downloading and verifying registrations'):
+            if not record.get('deleted_at'):download_image(record['photo'])
         current = get_db().execute('SELECT updated_at FROM registration_events WHERE key=?',(event_key,)).fetchone()
         result['local_event_updated_at'] = current['updated_at'] if current else None
         batch = uuid.uuid4().hex
@@ -1629,6 +1832,7 @@ def prepare_website_download(event_key):
 
 
 @app.post('/offline/sync/download/apply')
+@tracked_transfer
 def sync_download_apply():
     require_laptop()
     event_guard(admin=True)
@@ -1659,7 +1863,7 @@ def apply_website_download(batch, *, initial_setup=False):
         db.execute('UPDATE registration_events SET active=0 WHERE active=1')
         db.execute("UPDATE registration_events SET active=1,deleted_at='' WHERE id=?",(event_id,))
         db.execute('DELETE FROM offline_sync_batches WHERE event_key<>?',(saved['event_key'],))
-        for remote in payload['records']:
+        for remote in transfer_records(payload['records'],'Merging registrations into laptop'):
             row = db.execute('SELECT * FROM event_attendees WHERE key=?',(remote['key'],)).fetchone()
             if row:
                 local = local_document(row, saved['event_key'])
@@ -1682,7 +1886,9 @@ def apply_website_download(batch, *, initial_setup=False):
                 counts['downloaded']+=1
             save_baseline(remote)
             db.execute('DELETE FROM offline_conflicts WHERE ticket_key=?',(remote['key'],))
-        for remote in payload.get('tombstones',[]):
+        tombstones=payload.get('tombstones',[])
+        deletion_records=transfer_records(tombstones,'Reviewing website deletion notices') if tombstones else []
+        for remote in deletion_records:
             row = db.execute("SELECT * FROM event_attendees WHERE key=? AND deleted_at=''",(remote['ticket_key'],)).fetchone()
             if row:
                 remember_conflict(local_document(row),remote,['remote_deleted'])
@@ -1703,6 +1909,7 @@ def apply_website_download(batch, *, initial_setup=False):
 
 
 @app.post('/offline/sync/upload/prepare')
+@tracked_transfer
 def sync_upload_prepare():
     require_laptop()
     event_guard(admin=True)
@@ -1713,7 +1920,7 @@ def sync_upload_prepare():
         abort(404)
     pending = pending_records(event['id'])
     records = []
-    for item in pending:
+    for item in transfer_records(pending,'Preparing upload preview'):
         if get_db().execute('SELECT 1 FROM offline_conflicts WHERE ticket_key=?',(item['record']['key'],)).fetchone():
             continue
         identity = exchange.digest(item)
@@ -1736,6 +1943,7 @@ def sync_upload_prepare():
 
 
 @app.post('/offline/sync/upload/run')
+@tracked_transfer
 def sync_upload_run():
     require_laptop()
     event_guard(admin=True)
@@ -1749,7 +1957,7 @@ def sync_upload_run():
         return jsonify(ok=False,error='Another manual transfer is in progress.'),409
     counts = dict(acknowledged=0,failed=0,conflicting=0,errors=[])
     try:
-        for body in json.loads(saved['payload_json']):
+        for body in transfer_records(json.loads(saved['payload_json']),'Uploading registrations and verifying acknowledgements',outcome=''):
             record = body['record']
             try:
                 # A staged preview is immutable; changed registrations require a fresh preview.
@@ -1781,6 +1989,7 @@ def sync_upload_run():
                 audit('upload_acknowledged',record['key'])
                 db.commit()
                 counts['acknowledged']+=1
+                transfer_report('Uploading registrations and verifying acknowledgements',name=record['name'],outcome='Acknowledged by website')
             except (ValueError,requests.RequestException,OSError) as exc:
                 get_db().rollback()
                 result = getattr(exc,'result',{})
@@ -1793,6 +2002,7 @@ def sync_upload_run():
                 else:
                     counts['failed']+=1
                 counts['errors'].append(record['name']+': '+(str(exc) if isinstance(exc,ValueError) else 'Connection/image operation failed; retry manually.'))
+                transfer_report('Uploading registrations and verifying acknowledgements',name=record['name'],outcome='Needs review' if result.get('code')=='CONFLICT' else 'Failed — retry manually')
         audit('manual_upload',detail=exchange.canonical({k:v for k,v in counts.items() if k!='errors'}))
         get_db().execute('DELETE FROM offline_sync_batches WHERE key=?',(batch,))
         get_db().commit()

@@ -1,12 +1,22 @@
+{% macro progress(kind) %}
+<div id="{{ kind }}ProgressPanel" class="transfer-progress" hidden>
+  <p id="{{ kind }}ProgressStage" role="status" aria-live="polite"></p>
+  <progress id="{{ kind }}Progress" max="100" aria-label="{{ kind|title }} progress"></progress>
+  <p id="{{ kind }}ProgressCount"></p><p id="{{ kind }}ProgressName" class="transfer-current-name"></p>
+  <details><summary>Registration activity (most recent 100)</summary><ol id="{{ kind }}ProgressNames" class="transfer-name-log"></ol></details>
+</div>
+{% endmacro %}
 {% macro download(connected) %}
 <section class="control-card" id="downloadTransfer"><h2>Download changes from website</h2><p>Download the active event, directory, artwork and registrations. Review the snapshot before merging. Local edits are compared and conflicts kept for review.</p>
   <form id="downloadForm"><button class="primary-button" {% if not connected %}disabled{% endif %}>Prepare download of active website event</button></form>
+  {{ progress('download') }}
   <div id="downloadPreview" class="transfer-preview" hidden><p id="downloadDescription"></p><button class="primary-button" id="confirmDownload">Confirm merge into laptop</button></div>
 </section>
 {% endmacro %}
 {% macro upload(connected, active) %}
 <section class="control-card" id="uploadTransfer"><h2>Upload local changes to website</h2><p>Review new and modified registrations before uploading. Original ticket keys and creation times stay intact.</p>
   <form id="uploadForm">{% if active %}<input type="hidden" name="event_id" value="{{ active.id }}"><p><strong>{{ active.name }}</strong></p>{% endif %}<button class="primary-button" {% if not connected or not active %}disabled{% endif %}>Preview pending uploads</button></form>
+  {{ progress('upload') }}
   <div id="uploadPreview" class="transfer-preview" hidden><p id="uploadDescription"></p><div class="table-scroll"><table><thead><tr><th>Delegate</th><th>Created</th><th>Action</th><th>Paid</th></tr></thead><tbody id="uploadRows"></tbody></table></div><button class="primary-button" id="confirmUpload">Confirm upload to website</button></div>
 </section>
 {% endmacro %}
