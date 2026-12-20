@@ -1,5 +1,11 @@
 # Publishing application updates
 
+The maintainer's current workflow is: implement requested changes, test the source
+and installers, publish the matching source and stable update, then let the user
+choose Check for updates, Download update, and Install and restart. Do not replace
+the installed desktop app directly unless the user separately asks for that.
+Publishing tested updates for requested work is authorized by this workflow.
+
 The installed application's **App updates** page reads only the latest stable
 public GitHub Release in `Pijeme/district4-offline-registration`. A Git push alone
 does not publish an application update. No checks run at startup, on reconnect,
@@ -43,8 +49,8 @@ records, website authorization and setup choices stay in the separate data folde
    Never relabel an older installer as a newer version. If the digest is missing,
    re-upload the asset; do not weaken the updater's checks.
 
-Publishing makes the installers publicly downloadable. Publish only after the
-maintainer has approved the tested release. No website credentials or GitHub
+Publishing makes the installers publicly downloadable. Follow the maintainer's
+authorized workflow above. No website credentials or GitHub
 tokens are shipped in the application or its installers.
 
 ## Installation and recovery

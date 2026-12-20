@@ -1,6 +1,33 @@
 # Agreed implementation
 
-Version 0.3.0 embeds the existing Flask registration/admin screens in a WebView2
+Version 0.3.7 adds a laptop-only Finance tab with an editable PHP registration
+amount, all-paid delegate counts and registration receipts by area, and a church
+contribution list drawn from the cached directory and event registrations.
+Amounts use integer centavos, save per event, reject concurrent overwrites, and
+are included in existing database backups. Website transfers retain their current
+attendee-only scope. PDF export includes saved breakdowns and combined receipts.
+Finance editing requires the website event-admin password: explicit website
+verification caches only a local salted hash, then offline unlocks last 15 minutes.
+No credentials or records are packaged. The new workflow tests and publishes the
+matching update/source; the user installs it through App updates. The installed
+0.3.6 application stays unchanged during this release work. Confirmed print-job
+items and fully confirmed batches are hidden from the pending list while saved
+confirmations and immutable attempt history remain retained.
+
+Version 0.3.6 adds an owned native printer dialog above the desktop
+and a Release selected action with individual/select-all checkboxes. Only paid,
+physically printed, unreleased IDs are eligible. A named handover confirmation
+precedes the existing per-attendee status requests; conflicts stay pending for
+manual retry. The 0.3.5 paper-form correction and fixed ID layout are retained.
+The tested changes are packaged and installed locally as version 0.3.6.
+No new public release is published by this local installation.
+
+The preceding 0.3.5 correction retained the original 0.3.2 printer interface and fixed
+position, with only the driver's paper-form handoff corrected. The configurable
+Print alignment feature remains removed. Runtime registrations, payment,
+physical-print/release confirmations and jobs are retained.
+
+Version 0.3.6 embeds the existing Flask registration/admin screens in a WebView2
 Windows application. The laptop does not open an external browser. Only phones
 use browser access. The former Tk interface remains for historical preview checks.
 
@@ -15,9 +42,19 @@ the runtime data folder and are removed after submission or cancellation.
 Cancel print removes a complete tracked batch, preserving attendee/payment/print
 and release statuses. It waits for any open native print dialog to finish before
 removing a batch; already spooled pages are controlled in the Windows queue.
-ID output is 93 x 143 mm across the native drawing bounds, browser print layout
-and PNG DPI metadata. Native paper units round upwards without changing the exact
-artwork bounds. The existing ID composition and registration workflow are reused.
+ID output is 93 x 141 mm across the native drawing bounds, browser print layout
+and PNG DPI metadata, on separate 100 x 148 mm paper. An alignment correction of
+0.5 mm left and up from center places the top/left at 3 mm and bottom/right at
+4 mm. The native payload and both browser print paths share that placement;
+downloaded artwork retains its original composition and physical dimensions.
+Native validation reads the actual GDI device-context paper size, printable area
+and precise pixel offsets after the print dialog and again per page. It rejects
+wrong paper, landscape and clipping, without scaling the artwork or changing
+global printer preferences. Managed PageSettings alone cannot establish the
+driver's accepted sheet size: the Epson L1300 can retain an A4 device context
+while a managed custom PaperSize says 100 x 148. Device offsets also avoid its
+rounded HardMargin coordinates. The existing renderer and manual confirmations
+are reused; a physical print and measurement remain necessary.
 
 Manual transfer endpoints publish per-request local progress tokens. The shared
 Admin/settings controls poll local status only, showing verified record counts,

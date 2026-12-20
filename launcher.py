@@ -35,7 +35,7 @@ from PIL import Image, ImageTk
 
 ROOT = Path(getattr(sys, '_MEIPASS', Path(__file__).resolve().parent))
 TITLE = 'IOWO District 4 · Offline Registration'
-APP_VERSION='0.3.0'
+APP_VERSION='0.3.7'
 
 
 def local_health(url,ca_file):
@@ -72,11 +72,17 @@ def windows_print_job(payload, directory):
     if os.name!='nt':return dict(ok=False,error='Native printing requires Windows.')
     request_path=Path(directory)/'request.json'
     request_path.write_text(json.dumps(payload,ensure_ascii=False),encoding='utf-8')
-    result=subprocess.run(['powershell.exe','-NoProfile','-STA','-ExecutionPolicy','Bypass',
+    with subprocess.Popen(['powershell.exe','-NoProfile','-STA','-ExecutionPolicy','Bypass',
         '-File',str(ROOT/'windows_print.ps1'),'-RequestPath',str(request_path)],
-        capture_output=True,text=True,encoding='utf-8',errors='replace',creationflags=subprocess.CREATE_NO_WINDOW)
+        stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,encoding='utf-8',errors='replace',
+        creationflags=subprocess.CREATE_NO_WINDOW) as process:
+        # Windows foreground permission belongs to the app the user clicked.
+        # Grant it only to this batch's helper, never to every process.
+        try:ctypes.windll.user32.AllowSetForegroundWindow(process.pid)
+        except (AttributeError,OSError):pass
+        output,_=process.communicate()
     # No timeout/retry: a slow driver must never cause duplicate submission.
-    try:return json.loads(result.stdout.strip().lstrip('\ufeff'))
+    try:return json.loads(output.strip().lstrip('\ufeff'))
     except ValueError:return dict(ok=False,error='Windows did not confirm submission. Check the printer before retrying.')
 
 
@@ -810,7 +816,7 @@ class DesktopHost:
     def __init__(self, core, *, testing=False):
         self.core=core
         if os.name=='nt':
-            core.app.config.update(NATIVE_PRINT_HANDLER=windows_print_job,PRINTER_LIST_HANDLER=lambda:windows_info('Printers'))
+            core.app.config.update(NATIVE_PRINT_HANDLER=self.print_job,PRINTER_LIST_HANDLER=lambda:windows_info('Printers'))
         self.testing=testing
         self.window=None
         self.servers={}
@@ -829,6 +835,16 @@ class DesktopHost:
                         server_ready=False,hotspot_ready=False,phone_ready=False,firewall_ready=False,printer_ready=False)
         self.updater=app_updates.AppUpdater(core.data_path(),APP_VERSION)
         self.desktop=self.make_desktop_application()
+
+    def print_job(self, payload, directory):
+        """Read the desktop handle on its UI thread for native dialog ownership."""
+        native=getattr(self.window,'native',None)
+        if native is None:raise ValueError('Reopen the Desktop software before printing.')
+        from System import Action
+        handles=[]
+        native.Invoke(Action(lambda:handles.append(int(native.Handle.ToInt64()))))
+        if not handles or not handles[0]:raise ValueError('The Desktop window is no longer available.')
+        return windows_print_job(dict(payload,owner_handle=handles[0],owner_pid=os.getpid()),directory)
 
     def password_revision(self):
         return hashlib.sha256(self.core.load_settings().get('admin_password_hash','').encode()).hexdigest()
@@ -1430,7 +1446,9 @@ def desktop_smoke_test(host,report):
         host.core.get_db().execute('UPDATE registration_events SET next_number=3 WHERE id=?',(event_id,))
         host.core.get_db().execute('UPDATE event_attendees SET paid=1 WHERE event_id=? AND number=1',(event_id,))
         host.core.get_db().commit()
-        settings=host.core.load_settings();settings.update(website_event_key=event['key'],website_token='1'*64)
+        settings=host.core.load_settings();settings.update(website_event_key=event['key'],website_token='1'*64,
+            website_admin_password_hash=host.core.generate_password_hash('SyntheticFinancePass!'),
+            website_admin_password_origin=settings['website_url'])
         host.core.save_settings(settings)
         host.mark_step('event','done')
         return dict(ok=True,message='Temporary website active event downloaded')
@@ -1444,11 +1462,11 @@ def desktop_smoke_test(host,report):
         host.core.website_request=offline_website
         host.core.app.config['PRINTER_LIST_HANDLER']=lambda:dict(ok=True,printers=[dict(Name='Test Printer A',Default=True),dict(Name='Test Printer B')])
         def fake_print(payload,directory):
-            test_print_sizes.append((payload.get('width_mm'),payload.get('height_mm')))
+            test_print_sizes.append((payload.get('width_mm'),payload.get('height_mm'),payload.get('paper_width_mm'),payload.get('paper_height_mm'),payload.get('offset_x_mm'),payload.get('offset_y_mm')))
             return dict(ok=True,printer=payload['printer'])
         host.core.app.config['NATIVE_PRINT_HANDLER']=fake_print
         update_bytes=b'MZ'+b'synthetic-update-installer-'*200
-        update_version='0.3.1'
+        update_version='0.3.8'
         class UpdateResponse:
             status_code=200
             headers={}
@@ -1536,6 +1554,16 @@ def desktop_smoke_test(host,report):
         action("document.getElementById('adminFrame').contentDocument.getElementById('eventPrintSelectAll').click()",
                "document.getElementById('adminFrame').contentDocument.querySelectorAll('.event-print-select:checked').length===1")
         result['bulk_print_excludes_printed']=window.evaluate_js("(()=>{const d=document.getElementById('adminFrame').contentDocument;const printed=d.querySelector('[data-printed=\"1\"] .event-print-select');return printed.disabled&&!printed.checked&&d.getElementById('eventPrintSelectAll').checked&&d.getElementById('eventPrintSelectionCount').textContent==='1 ID selected';})()")
+        action("document.getElementById('adminFrame').contentDocument.getElementById('eventReleaseSelectAll').click()",
+               "document.getElementById('adminFrame').contentDocument.querySelectorAll('.event-release-select:checked').length===1")
+        result['bulk_release_requires_paid_physical_print']=window.evaluate_js("(()=>{const d=document.getElementById('adminFrame').contentDocument;return d.querySelector('[data-key=\"22222222222222222222222222222222\"] .event-release-select').disabled&&d.getElementById('eventReleaseSelectionCount').textContent==='1 ID selected for release';})()")
+        action("document.getElementById('adminFrame').contentDocument.getElementById('eventReleaseSelected').click()",
+               "document.getElementById('adminFrame').contentDocument.getElementById('eventConfirmDialog').open")
+        result['bulk_release_names_confirmed']=window.evaluate_js("(()=>{const d=document.getElementById('adminFrame').contentDocument,t=d.getElementById('eventConfirmMessage').textContent;return t.includes('PRINT TEST 1')&&!t.includes('PRINT TEST 2');})()")
+        window.evaluate_js("document.getElementById('adminFrame').contentDocument.getElementById('eventConfirmCancel').click()")
+        wait_for("!document.getElementById('adminFrame').contentDocument.getElementById('eventReleaseSelected').disabled")
+        result['bulk_release_cancel_keeps_status']=window.evaluate_js("[...document.getElementById('adminFrame').contentDocument.querySelectorAll('[data-attendee-row]')].every(row=>row.dataset.released==='0')")
+        window.evaluate_js("document.getElementById('adminFrame').contentDocument.getElementById('eventReleaseSelectAll').click()")
         window.evaluate_js("document.getElementById('adminFrame').contentDocument.getElementById('eventPrintSelectAll').click()")
         # Each action view filters by the remaining work as well as its columns.
         for mode,field in [('payment','paid'),('print','printed'),('release','released')]:
@@ -1555,13 +1583,28 @@ def desktop_smoke_test(host,report):
         result['multiple_printer_jobs_nonmodal']=window.evaluate_js("(()=>{const d=document.getElementById('adminFrame').contentDocument;return !d.querySelector('dialog[open]')&&!d.getElementById('eventRefresh').disabled&&d.getElementById('eventPrintJobsList').textContent.includes('Test Printer A')&&d.getElementById('eventPrintJobsList').textContent.includes('Test Printer B');})()")
         window.evaluate_js("document.getElementById('adminFrame').contentDocument.getElementById('eventPrintJobsTab').click()")
         action("(()=>{const d=document.getElementById('adminFrame').contentDocument,j=d.querySelector('.event-print-job'),c=j.querySelector('input');c.click();j.querySelector('button').click();})()",
-               "document.getElementById('adminFrame').contentDocument.getElementById('eventPrintJobsList').textContent.includes('Physical prints confirmed')")
+               "document.getElementById('adminFrame').contentDocument.querySelectorAll('.event-print-job').length===1")
         result['job_physical_confirmation']=True
-        result['id_print_size']=bool(test_print_sizes) and all(size==(93,143) for size in test_print_sizes)
+        result['confirmed_print_job_disappears']=window.evaluate_js("(()=>{const d=document.getElementById('adminFrame').contentDocument;return d.getElementById('eventPrintJobsCount').textContent==='1'&&!d.getElementById('eventPrintJobsList').textContent.includes('Physical prints confirmed');})()")
+        result['id_print_size']=bool(test_print_sizes) and all(size[:4]==(93,141,100,148) for size in test_print_sizes)
+        result['id_print_position']=bool(test_print_sizes) and all(size[4:]==(-.5,-.5) for size in test_print_sizes)
         result['cancel_print_beside_retry']=window.evaluate_js("(()=>{const d=document.getElementById('adminFrame').contentDocument,c=[...d.querySelectorAll('[data-cancel-print]')].find(button=>button.previousElementSibling?.textContent.startsWith('Reprint remaining IDs'));return !!c;})()")
         action("(()=>{const d=document.getElementById('adminFrame').contentDocument,c=[...d.querySelectorAll('[data-cancel-print]')].find(button=>button.previousElementSibling?.textContent.startsWith('Reprint remaining IDs'));c.click();})()",
-               "document.getElementById('adminFrame').contentDocument.querySelectorAll('.event-print-job').length===1")
-        result['cancel_print_removes_batch']=window.evaluate_js("(()=>{const d=document.getElementById('adminFrame').contentDocument;return d.querySelectorAll('[data-attendee-row]').length===2&&d.getElementById('eventPrintJobsList').textContent.includes('Physical prints confirmed')&&!d.querySelector('dialog[open]');})()")
+               "document.getElementById('adminFrame').contentDocument.querySelectorAll('.event-print-job').length===0")
+        result['cancel_print_removes_batch']=window.evaluate_js("(()=>{const d=document.getElementById('adminFrame').contentDocument;return d.querySelectorAll('[data-attendee-row]').length===2&&d.getElementById('eventPrintJobsList').textContent.includes('No pending print jobs')&&!d.querySelector('dialog[open]');})()")
+        # Exercise a two-ID deliberate reprint using the same authenticated API.
+        # Even previously printed attendees need confirmation for this new attempt.
+        window.evaluate_js("(()=>{const d=document.getElementById('adminFrame').contentDocument,s=d.querySelector('.event-shell'),form=new d.defaultView.FormData();for(const [key,value] of Object.entries({event_id:s.dataset.eventId,native:'yes',printer:'Test Printer B',job_key:'33333333333333333333333333333333'}))form.set(key,value);form.append('keys','11111111111111111111111111111111');form.append('keys','22222222222222222222222222222222');d.defaultView.fetch(s.dataset.printPrepareUrl,{method:'POST',credentials:'same-origin',headers:{'X-CSRF-Token':s.dataset.csrf},body:form}).then(response=>response.json()).then(()=>d.getElementById('eventRefreshPrintJobs').click());})()")
+        wait_for("(()=>{const d=document.getElementById('adminFrame').contentDocument;return d.querySelectorAll('.event-print-job .event-print-result input').length===2&&d.getElementById('eventPrintJobsList').textContent.includes('Awaiting physical print confirmation');})()")
+        result['deliberate_reprint_needs_own_confirmation']=True
+        action("(()=>{const d=document.getElementById('adminFrame').contentDocument,j=d.querySelector('.event-print-job');j.querySelector('input[value=\"11111111111111111111111111111111\"]').click();j.querySelector('button').click();})()",
+               "document.getElementById('adminFrame').contentDocument.querySelectorAll('.event-print-job .event-print-result input').length===1")
+        result['confirmed_print_item_disappears']=window.evaluate_js("(()=>{const d=document.getElementById('adminFrame').contentDocument,j=d.querySelector('.event-print-job');return !j.querySelector('input[value=\"11111111111111111111111111111111\"]')&&j.querySelector('input').value==='22222222222222222222222222222222'&&j.querySelector('summary').textContent.includes('1 ID remaining');})()")
+        action("(()=>{const d=document.getElementById('adminFrame').contentDocument,j=d.querySelector('.event-print-job');j.querySelector('input').click();j.querySelector('button').click();})()",
+               "document.getElementById('adminFrame').contentDocument.querySelectorAll('.event-print-job').length===0")
+        result['all_confirmed_print_groups_disappear']=window.evaluate_js("(()=>{const d=document.getElementById('adminFrame').contentDocument;return d.getElementById('eventPrintJobsCount').textContent==='0'&&!d.querySelector('.event-printer-group')&&d.getElementById('eventPrintJobsList').textContent.includes('No pending print jobs');})()")
+        with host.core.app.app_context():
+            result['hidden_print_confirmations_preserved']=host.core.get_db().execute("SELECT COUNT(*) FROM offline_print_jobs WHERE state='completed'").fetchone()[0]>=2
         window.evaluate_js("document.getElementById('adminFrame').contentDocument.getElementById('eventProcessingTab').click()")
         result['event_controls_removed']=window.evaluate_js("!document.getElementById('adminFrame').contentDocument.querySelector('#eventCreateButton,#eventEditButton,#eventAdminSelect,#eventConfigForm')")
         action("document.getElementById('adminFrame').contentDocument.getElementById('eventSettingsButton').click()","document.getElementById('adminFrame').contentDocument.getElementById('eventSettingsDialog').open")
@@ -1604,6 +1647,68 @@ def desktop_smoke_test(host,report):
         action("document.getElementById('adminFrame').contentDocument.getElementById('uploadForm').requestSubmit()",
                "!document.getElementById('adminFrame').contentDocument.getElementById('uploadPreview').hidden")
         result['settings_transfer_progress']=window.evaluate_js("(()=>{const d=document.getElementById('adminFrame').contentDocument;return !d.getElementById('uploadProgressPanel').hidden&&d.getElementById('uploadProgress').value===100&&d.getElementById('uploadProgressNames').textContent.includes('PRINT TEST 2');})()")
+        # Release workflow uses only these synthetic smoke-test attendees.
+        with host.core.app.app_context():
+            host.core.get_db().execute('UPDATE event_attendees SET paid=1,physical_printed=1,revision=revision+1')
+            host.core.get_db().commit()
+        action("document.querySelector('[data-page=admin]').click()",
+               "!!document.getElementById('adminFrame').contentDocument?.getElementById('eventReleaseSelectAll')")
+        action("(()=>{const d=document.getElementById('adminFrame').contentDocument,s=d.getElementById('eventAdminView');s.value='release';s.dispatchEvent(new Event('change'));const q=d.getElementById('eventSearch');q.value='PRINT TEST 1';q.dispatchEvent(new Event('input'));d.getElementById('eventReleaseSelectAll').click();})()",
+               "document.getElementById('adminFrame').contentDocument.querySelectorAll('.event-release-select:checked').length===1")
+        result['bulk_release_selects_visible_only']=window.evaluate_js("document.getElementById('adminFrame').contentDocument.querySelector('.event-release-select:checked').value==='11111111111111111111111111111111'")
+        window.evaluate_js("(()=>{const d=document.getElementById('adminFrame').contentDocument,q=d.getElementById('eventSearch');q.value='';q.dispatchEvent(new Event('input'));d.getElementById('eventReleaseSelectAll').click();d.getElementById('eventReleaseSelected').click();})()")
+        wait_for("document.getElementById('adminFrame').contentDocument.getElementById('eventConfirmDialog').open")
+        with host.core.app.app_context():
+            host.core.get_db().execute("UPDATE event_attendees SET revision=revision+1 WHERE key=?",('2'*32,))
+            host.core.get_db().commit()
+        action("document.getElementById('adminFrame').contentDocument.getElementById('eventConfirmYes').click()",
+               "document.getElementById('adminFrame').contentDocument.getElementById('eventReleaseBatchStatus').textContent.includes('1 of 2 IDs released.')")
+        wait_for("!document.getElementById('adminFrame').contentDocument.getElementById('eventReleaseSelected').disabled")
+        result['bulk_release_conflict_keeps_pending']=window.evaluate_js("(()=>{const d=document.getElementById('adminFrame').contentDocument;return d.querySelector('[data-key=\"11111111111111111111111111111111\"]').dataset.released==='1'&&d.querySelector('[data-key=\"22222222222222222222222222222222\"]').dataset.released==='0'&&d.getElementById('eventReleaseBatchStatus').textContent.includes('another window');})()")
+        action("document.getElementById('adminFrame').contentDocument.getElementById('eventReleaseSelected').click()",
+               "document.getElementById('adminFrame').contentDocument.getElementById('eventConfirmDialog').open")
+        action("document.getElementById('adminFrame').contentDocument.getElementById('eventConfirmYes').click()",
+               "document.getElementById('adminFrame').contentDocument.getElementById('eventReleaseBatchStatus').textContent==='1 of 1 IDs released.'")
+        wait_for("document.getElementById('adminFrame').contentDocument.getElementById('eventCompletedCount').textContent==='2'")
+        result['bulk_release_manual_retry_completes']=window.evaluate_js("(()=>{const d=document.getElementById('adminFrame').contentDocument;return [...d.querySelectorAll('.event-release-select')].every(input=>input.disabled&&!input.checked)&&d.getElementById('eventReleaseSelected').disabled;})()")
+        with host.core.app.app_context():
+            host.core.get_db().execute("INSERT INTO sheet_accounts_cache SELECT COALESCE(MAX(sheet_row),0)+1,'Synthetic pastor','2','CONTRIBUTION TEST CHURCH','','Pastor' FROM sheet_accounts_cache")
+            host.core.get_db().commit()
+        action("document.getElementById('adminFrame').contentDocument.getElementById('eventFinanceTab').click()",
+               "document.getElementById('adminFrame').contentDocument.querySelectorAll('#eventFinanceChurchRows input').length===2")
+        result['finance_tab_and_readonly_inputs']=window.evaluate_js("(()=>{const d=document.getElementById('adminFrame').contentDocument;return !d.getElementById('eventFinancePanel').hidden&&d.querySelector('.event-roster-wrap').hidden&&d.querySelector('.event-bulk-print').hidden&&d.getElementById('eventFinanceFee').readOnly&&d.getElementById('eventFinanceSaveFee').disabled&&d.getElementById('eventFinancePaid').textContent==='2 / 2';})()")
+        action("document.getElementById('adminFrame').contentDocument.getElementById('eventFinanceUnlock').click()",
+               "document.getElementById('adminFrame').contentDocument.getElementById('eventFinanceUnlockDialog').open")
+        action("(()=>{const d=document.getElementById('adminFrame').contentDocument;d.getElementById('eventFinancePassword').value='Wrong synthetic password';d.getElementById('eventFinanceUnlockForm').requestSubmit();})()",
+               "document.getElementById('adminFrame').contentDocument.getElementById('eventFinanceUnlockError').textContent.includes('Incorrect website')")
+        result['finance_wrong_password_denied']=window.evaluate_js("(()=>{const d=document.getElementById('adminFrame').contentDocument;return d.getElementById('eventFinanceFee').readOnly&&d.getElementById('eventFinancePassword').value==='';})()")
+        action("(()=>{const d=document.getElementById('adminFrame').contentDocument;d.getElementById('eventFinancePassword').value='SyntheticFinancePass!';d.getElementById('eventFinanceUnlockForm').requestSubmit();})()",
+               "!document.getElementById('adminFrame').contentDocument.getElementById('eventFinanceFee').readOnly")
+        result['finance_offline_password_unlock']=not window.evaluate_js("document.getElementById('adminFrame').contentDocument.getElementById('eventFinanceUnlockDialog').open") and len(manual_requests)==1
+        action("(()=>{const d=document.getElementById('adminFrame').contentDocument,i=d.getElementById('eventFinanceFee');i.value='300.50';i.dispatchEvent(new Event('input'));d.getElementById('eventFinanceFeeForm').requestSubmit();})()",
+               "document.getElementById('adminFrame').contentDocument.getElementById('eventFinanceRegistration').textContent.includes('601.00')")
+        result['finance_registration_fee_and_area_totals']=window.evaluate_js("(()=>{const d=document.getElementById('adminFrame').contentDocument;return d.getElementById('eventFinanceFee').value==='300.50'&&d.getElementById('eventFinanceAreaRows').textContent.includes('601.00')&&d.getElementById('eventFinancePaidCount').textContent==='2';})()")
+        window.evaluate_js("(()=>{const d=document.getElementById('adminFrame').contentDocument,inputs=[...d.querySelectorAll('#eventFinanceChurchRows input')];inputs.forEach((input,index)=>{input.value=index?'50.00':'125.25';input.dispatchEvent(new Event('input'));});})()")
+        result['finance_church_inputs_total_before_save']=window.evaluate_js("(()=>{const d=document.getElementById('adminFrame').contentDocument;return d.getElementById('eventFinanceEnteredTotal').textContent.includes('175.25')&&d.getElementById('eventFinancePDF').getAttribute('aria-disabled')==='true'&&d.getElementById('eventFinanceContributions').textContent.includes('0.00');})()")
+        action("document.getElementById('adminFrame').contentDocument.getElementById('eventFinanceSaveChurches').click()",
+               "document.getElementById('adminFrame').contentDocument.getElementById('eventFinanceTotal').textContent.includes('776.25')")
+        result['finance_church_save_and_combined_total']=window.evaluate_js("(()=>{const d=document.getElementById('adminFrame').contentDocument;return d.getElementById('eventFinanceContributions').textContent.includes('175.25')&&d.getElementById('eventFinancePDF').getAttribute('aria-disabled')==='false'&&d.getElementById('eventFinanceUnsaved').textContent==='No unsaved church contributions.';})()")
+        window.evaluate_js("(()=>{const d=document.getElementById('adminFrame').contentDocument;d.defaultView.fetch(d.getElementById('eventFinancePDF').href,{credentials:'same-origin'}).then(async response=>{const bytes=new Uint8Array(await response.arrayBuffer());d.body.dataset.financePdf=(response.status===200&&response.headers.get('Content-Type').includes('application/pdf')&&bytes.length>1000&&String.fromCharCode(...bytes.slice(0,5))==='%PDF-')?'ok':'failed';});})()")
+        wait_for("document.getElementById('adminFrame').contentDocument.body.dataset.financePdf==='ok'")
+        result['finance_pdf_download_response']=True
+        if host.capture:
+            window.evaluate_js("document.getElementById('adminFrame').contentDocument.getElementById('eventFinancePanel').scrollIntoView({block:'start'})")
+            time.sleep(.2)
+            from System import Action
+            from System.IO import MemoryStream
+            from Microsoft.Web.WebView2.Core import CoreWebView2CapturePreviewImageFormat
+            stream=MemoryStream();tasks=[]
+            window.native.Invoke(Action(lambda:tasks.append(window.native.webview.CoreWebView2.CapturePreviewAsync(CoreWebView2CapturePreviewImageFormat.Png,stream))))
+            if not tasks[0].Wait(10000):raise RuntimeError('Finance preview capture timed out.')
+            image=Path(host.capture);image.with_name(image.stem+'-finance'+image.suffix).write_bytes(bytes(stream.ToArray()));stream.Dispose()
+        action("document.getElementById('adminFrame').contentDocument.getElementById('eventFinanceLock').click()",
+               "document.getElementById('adminFrame').contentDocument.getElementById('eventFinanceFee').readOnly")
+        result['finance_lock_disables_editing']=window.evaluate_js("[...document.getElementById('adminFrame').contentDocument.querySelectorAll('#eventFinanceChurchRows input')].every(input=>input.readOnly)")
         action("document.querySelector('[data-page=updates]').click()","!document.getElementById('updatesPage').hidden")
         result['app_updates_manual_only']=not update_requests
         result['app_update_current_version']=window.evaluate_js("document.getElementById('appCurrentVersion').textContent==="+json.dumps(APP_VERSION))

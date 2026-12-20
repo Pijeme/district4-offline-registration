@@ -179,13 +179,16 @@ class RegistrationTests(RegistrationFixture):
             self.assertEqual(response.status_code,200,(path,response.data[:300]))
         response=self.client.post('/event-registration/admin/print/prepare',headers=headers,data=dict(event_id=self.event_id,keys=[person['key']]))
         self.assertEqual(response.status_code,200,response.data)
-        self.assertIn('93mm 143mm',response.json['html'])
-        self.assertEqual((response.json['width_mm'],response.json['height_mm']),(93,143))
+        self.assertIn('size:100mm 148mm;margin:3.0mm 4.0mm 4.0mm 3.0mm',response.json['html'])
+        self.assertIn('width:93mm;height:141mm',response.json['html'])
+        self.assertEqual((response.json['width_mm'],response.json['height_mm']),(93,141))
+        self.assertEqual((response.json['paper_width_mm'],response.json['paper_height_mm']),(100,148))
+        self.assertEqual((response.json['offset_x_mm'],response.json['offset_y_mm']),(-.5,-.5))
         image=self.client.get('/event-registration/image/'+person['key']+'/id.png')
         with Image.open(io.BytesIO(image.data)) as printed:
             dpi_x,dpi_y=printed.info['dpi']
             self.assertAlmostEqual(printed.width/dpi_x*25.4,93,delta=.01)
-            self.assertAlmostEqual(printed.height/dpi_y*25.4,143,delta=.01)
+            self.assertAlmostEqual(printed.height/dpi_y*25.4,141,delta=.01)
         self.assertEqual(self.db_person(person['key'])['physical_printed'],0)
 
     def test_csrf_local_only_controls_and_public_data_boundaries(self):
@@ -246,6 +249,153 @@ class RegistrationTests(RegistrationFixture):
         self.assertFalse(pending.exists())
 
 
+class FinanceTests(RegistrationFixture):
+    password='SyntheticFinancePass!'
+    base='/event-registration/admin/finance'
+
+    def setUp(self):
+        super().setUp()
+        self.headers=self.csrf(admin=True)
+        settings=core.load_settings()
+        settings.update(website_admin_password_hash=core.generate_password_hash(self.password),
+                        website_admin_password_origin=settings['website_url'])
+        core.save_settings(settings)
+
+    def summary(self):
+        response=self.client.get(self.base)
+        self.assertEqual(response.status_code,200,response.data)
+        return response.json
+
+    def unlock(self,client=None):
+        client=client or self.client
+        headers=self.csrf(client,admin=True)
+        response=client.post(self.base+'/unlock',headers=headers,data=dict(event_key=EVENT,password=self.password))
+        self.assertEqual(response.status_code,200,response.data)
+        return client,headers
+
+    def fee(self,amount='250.50',revision=0):
+        return self.client.post(self.base+'/fee',headers=self.headers,data=dict(event_key=EVENT,amount=amount,revision=revision))
+
+    def contributions(self,changes):
+        return self.client.post(self.base+'/contributions',headers=self.headers,data=dict(event_key=EVENT,changes=json.dumps(changes)))
+
+    def test_all_paid_count_even_before_print_release_and_exclude_deleted_or_drafts(self):
+        paid=self.create_person(paid=1,area='1')
+        self.create_person(paid=1,physical_printed=1,released=1,area='2')
+        self.create_person(area='1')
+        self.create_person(paid=1,complete=0,area='3')
+        self.create_person(paid=1,deleted_at=core.utc_now_iso(),area='4')
+        before=self.db_person(paid['key'])
+        with patch('app.website_request',side_effect=AssertionError('No automatic online request')):
+            self.unlock();self.assertEqual(self.fee().status_code,200)
+            data=self.summary()
+        self.assertEqual((data['registered'],data['paid'],data['registration_received_cents']),(3,2,50100))
+        self.assertEqual([(row['area'],row['paid'],row['received_cents']) for row in data['areas']],[('1',1,25050),('2',1,25050)])
+        self.assertEqual(self.db_person(paid['key']),before)
+        self.assertNotIn(self.password,json.dumps(data))
+        self.assertNotIn('website_admin_password_hash',json.dumps(data))
+
+    def test_money_requires_password_csrf_admin_and_laptop_and_relocks(self):
+        self.assertEqual(core.app.test_client().get(self.base).status_code,403)
+        self.assertEqual(self.client.get(self.base,environ_overrides={'REMOTE_ADDR':'192.168.1.10'}).status_code,403)
+        self.assertEqual(self.fee().status_code,403)
+        wrong=self.client.post(self.base+'/unlock',headers=self.headers,data=dict(event_key=EVENT,password='Wrong synthetic password'))
+        self.assertEqual(wrong.status_code,403)
+        self.assertEqual(self.client.post(self.base+'/unlock',data=dict(event_key=EVENT,password=self.password)).status_code,400)
+        self.unlock();self.assertEqual(self.fee().status_code,200)
+        self.assertEqual(self.client.post(self.base+'/lock',headers=self.headers,data=dict(event_key=EVENT)).status_code,200)
+        self.assertEqual(self.fee('300',1).status_code,403)
+        self.unlock()
+        with self.client.session_transaction() as state:state['finance_until']=0
+        self.assertEqual(self.fee('300',1).status_code,403)
+        self.assertEqual(self.fee('300',1).json['code'],'FINANCE_LOCKED')
+
+    def test_first_password_verification_is_explicit_and_cached_only_as_hash(self):
+        settings=core.load_settings();settings.pop('website_admin_password_hash');core.save_settings(settings)
+        with patch('app.website_request') as network:
+            response=self.client.post(self.base+'/unlock',headers=self.headers,data=dict(event_key=EVENT,password=self.password))
+            self.assertEqual(response.status_code,403);network.assert_not_called()
+            network.return_value=Mock(ok=True,json=Mock(return_value=dict(ok=True,access_token='b'*64)))
+            response=self.client.post(self.base+'/unlock',headers=self.headers,data=dict(event_key=EVENT,password=self.password,verify_website='yes'))
+            self.assertEqual(response.status_code,200,response.data)
+            self.assertEqual(network.call_count,1)
+            self.assertEqual(network.call_args.args,('POST','/enroll'))
+        settings=core.load_settings()
+        self.assertNotEqual(settings['website_admin_password_hash'],self.password)
+        self.assertTrue(core.check_password_hash(settings['website_admin_password_hash'],self.password))
+        self.assertNotIn(self.password,(self.root/'settings.json').read_text())
+        self.assertEqual(self.fee().status_code,200)
+
+    def test_amount_validation_revisions_and_event_scope(self):
+        self.unlock()
+        for amount in ['-1','1.001','NaN','Infinity','1e3','9999999999','']:
+            self.assertEqual(self.fee(amount).status_code,400,amount)
+        self.assertEqual(self.fee('0').status_code,200)
+        self.assertEqual(self.fee('200',0).status_code,409)
+        self.assertEqual(self.fee('200',1).status_code,200)
+        response=self.client.post(self.base+'/fee',headers=self.headers,data=dict(event_key='f'*32,amount='400',revision=2))
+        self.assertEqual(response.status_code,409)
+        self.assertEqual(self.summary()['fee_cents'],20000)
+
+    def test_contributions_include_all_directory_churches_deduplicate_and_total_exactly(self):
+        self.create_person(church='New church',area='2')
+        with core.app.app_context():
+            core.get_db().execute("INSERT INTO sheet_accounts_cache VALUES (2,'Other pastor','1','Test Church','Other address','Pastor')")
+            core.get_db().commit()
+        self.unlock();data=self.summary()
+        self.assertEqual(len(data['churches']),2)
+        changes=[dict(key=row['key'],amount=amount,revision=0) for row,amount in zip(data['churches'],['125.25','20.50'])]
+        self.assertEqual(self.contributions(changes).status_code,200)
+        self.assertEqual(self.summary()['contributions_received_cents'],14575)
+        self.create_person(paid=1);self.assertEqual(self.fee('100').status_code,200)
+        self.assertEqual(self.summary()['total_received_cents'],24575)
+        with core.app.app_context():
+            core.get_db().execute('DELETE FROM sheet_accounts_cache')
+            core.get_db().commit()
+        self.assertEqual(self.summary()['contributions_received_cents'],14575)
+        self.assertEqual(len(self.summary()['churches']),2)
+
+    def test_contribution_batch_conflict_or_invalid_amount_changes_nothing(self):
+        self.create_person(church='Another church',area='2');self.unlock()
+        one,two=self.summary()['churches']
+        self.assertEqual(self.contributions([dict(key=one['key'],amount='50',revision=0)]).status_code,200)
+        changes=[dict(key=two['key'],amount='200',revision=0),dict(key=one['key'],amount='70',revision=0)]
+        self.assertEqual(self.contributions(changes).status_code,409)
+        self.assertEqual(self.summary()['contributions_received_cents'],5000)
+        changes[1].update(revision=1,amount='-1')
+        self.assertEqual(self.contributions(changes).status_code,400)
+        self.assertEqual(self.summary()['contributions_received_cents'],5000)
+        self.assertEqual(self.contributions([dict(key='f'*64,amount='100',revision=0)]).status_code,400)
+
+    def test_concurrent_fee_edits_never_overwrite_each_other(self):
+        clients=[self.unlock(core.app.test_client()) for _ in range(2)]
+        def save(pair):
+            client,headers=pair
+            return client.post(self.base+'/fee',headers=headers,data=dict(event_key=EVENT,amount='125',revision=0)).status_code
+        with ThreadPoolExecutor(max_workers=2) as pool:statuses=list(pool.map(save,clients))
+        self.assertEqual(sorted(statuses),[200,409])
+        self.assertEqual(self.summary()['fee_revision'],1)
+
+    def test_pdf_uses_saved_finances_and_backup_preserves_them(self):
+        self.create_person(paid=1);self.unlock();self.assertEqual(self.fee('250.25').status_code,200)
+        church=self.summary()['churches'][0]
+        self.assertEqual(self.contributions([dict(key=church['key'],amount='100.50',revision=0)]).status_code,200)
+        with patch('reportlab.rl_config.pageCompression',0):report=self.client.get(self.base+'/report.pdf')
+        self.assertEqual(report.status_code,200,report.data[:100])
+        self.assertEqual(report.mimetype,'application/pdf')
+        self.assertTrue(report.data.startswith(b'%PDF-'))
+        self.assertIn(b'PHP 350.75',report.data)
+        self.assertIn(b'Test Church',report.data)
+        self.assertIn('attachment',report.headers['Content-Disposition'])
+        self.assertEqual(core.app.test_client().get(self.base+'/report.pdf').status_code,403)
+        with core.app.app_context():backup=core.create_backup()
+        with zipfile.ZipFile(backup) as archive:
+            snapshot=self.root/'finance-backup.db';snapshot.write_bytes(archive.read('registration.db'))
+        with closing(sqlite3.connect(snapshot)) as saved:
+            self.assertEqual(saved.execute('SELECT fee_cents FROM offline_event_finance').fetchone()[0],25025)
+            self.assertEqual(saved.execute('SELECT amount_cents FROM offline_church_contributions').fetchone()[0],10050)
+
+
 class PrintJobsTests(RegistrationFixture):
     def setUp(self):
         super().setUp()
@@ -253,7 +403,9 @@ class PrintJobsTests(RegistrationFixture):
         self.submissions=[]
         def print_job(payload,directory):
             self.submissions.append(payload)
-            self.assertEqual((payload['width_mm'],payload['height_mm']),(93,143))
+            self.assertEqual((payload['width_mm'],payload['height_mm']),(93,141))
+            self.assertEqual((payload['paper_width_mm'],payload['paper_height_mm']),(100,148))
+            self.assertEqual((payload['offset_x_mm'],payload['offset_y_mm']),(-.5,-.5))
             for path in payload['images']:
                 self.assertTrue(Path(path).is_relative_to(self.root))
                 with Image.open(path) as picture:
@@ -375,6 +527,10 @@ class PrintJobsTests(RegistrationFixture):
         finally:core._active_print_jobs.discard(key)
         self.assertEqual(self.client.post(url,headers=self.headers,data=dict(confirm='yes')).status_code,200)
         self.assertEqual(self.jobs(),[])
+
+
+
+
 
 
 class WebsiteExchangeTests(RegistrationFixture):
@@ -957,6 +1113,35 @@ class DesktopTests(RegistrationFixture):
         self.assertFalse(self.host.state['phone_ready'])
         self.assertEqual(self.host.state['local_address'],'192.168.137.1')
         self.assertEqual(self.host.servers,{})
+
+
+class NativePrintingTests(unittest.TestCase):
+    @unittest.skipUnless(os.name=='nt','Windows native printer bridge')
+    def test_native_cancel_preserves_owner_request_and_submits_only_once(self):
+        payload=dict(printer='Test printer',owner_handle=1234,owner_pid=4321,title='Synthetic delegate José',images=[])
+        with tempfile.TemporaryDirectory() as directory,patch('launcher.subprocess.Popen') as spawn,\
+                patch.object(launcher.ctypes.windll.user32,'AllowSetForegroundWindow',return_value=True) as allow:
+            process=spawn.return_value.__enter__.return_value
+            process.pid=2468
+            process.communicate.return_value=(json.dumps(dict(ok=True,cancelled=True,printer='Test printer')),'')
+            result=launcher.windows_print_job(payload,directory)
+            self.assertTrue(result['ok']);self.assertTrue(result['cancelled'])
+            self.assertEqual(json.loads((Path(directory)/'request.json').read_text(encoding='utf-8')),payload)
+            self.assertEqual(spawn.call_count,1)
+            process.communicate.assert_called_once_with()
+            allow.assert_called_once_with(2468)
+
+    @unittest.skipUnless(os.name=='nt','Windows native printer bridge')
+    def test_unreadable_native_response_never_retries_or_claims_success(self):
+        with tempfile.TemporaryDirectory() as directory,patch('launcher.subprocess.Popen') as spawn,\
+                patch.object(launcher.ctypes.windll.user32,'AllowSetForegroundWindow',return_value=False):
+            process=spawn.return_value.__enter__.return_value
+            process.pid=2468
+            process.communicate.return_value=('invalid helper response','')
+            result=launcher.windows_print_job(dict(printer='Synthetic printer',images=[]),directory)
+            self.assertFalse(result['ok'])
+            self.assertIn('Check the printer',result['error'])
+            self.assertEqual(spawn.call_count,1)
 
 
 class CertificateTests(unittest.TestCase):

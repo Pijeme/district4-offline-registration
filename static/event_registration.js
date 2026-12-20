@@ -51,6 +51,7 @@
   const csrf = shell.dataset.csrf;
   let pendingWrites = 0, writeGeneration = 0;
   let applyProgress = () => {};
+  let refreshFinance = () => {};
   const normalize = value => String(value || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLocaleLowerCase();
   const collator = new Intl.Collator(undefined, {numeric:true, sensitivity:'base'});
   function error(id, message) {
@@ -329,8 +330,147 @@
     });
   }
 
+  const financePanel=$('eventFinancePanel');
+  if(financePanel) {
+    const status=$('eventFinanceStatus'),fee=$('eventFinanceFee'),churchRows=$('eventFinanceChurchRows');
+    const unlockDialog=$('eventFinanceUnlockDialog'),drafts=new Map();
+    const currency=new Intl.NumberFormat('en-PH',{style:'currency',currency:'PHP'});
+    let model=null,feeDirty=false,feeRevision=0,busy=false,loading=false,generation=0,reload=false,lockTimer;
+    const money=cents=>cents===null?'Not set':currency.format(cents/100);
+    function cents(value,blankZero=false) {
+      value=String(value).trim();
+      if(!value && blankZero)return 0;
+      if(!/^(?:\d+(?:\.\d{1,2})?|\.\d{1,2})$/.test(value))return null;
+      const [whole,fraction='']=value.split('.'),amount=Number(whole||0)*100+Number(fraction.padEnd(2,'0'));
+      return Number.isSafeInteger(amount) && amount<=99999999999?amount:null;
+    }
+    function controls() {
+      const unlocked=!!model?.unlocked;
+      fee.readOnly=!unlocked||busy;
+      churchRows.querySelectorAll('input').forEach(input=>input.readOnly=!unlocked||busy);
+      $('eventFinanceUnlock').hidden=unlocked;$('eventFinanceUnlock').disabled=busy||!model;
+      $('eventFinanceLock').hidden=!unlocked;$('eventFinanceLock').disabled=busy;
+      $('eventFinanceSaveFee').disabled=!unlocked||busy||!feeDirty||cents(fee.value)===null;
+      $('eventFinanceSaveChurches').disabled=!unlocked||busy||!drafts.size||[...drafts.values()].some(item=>item.invalid);
+      $('eventFinanceSaveChurches').textContent='Save contributions'+(drafts.size?' ('+drafts.size+')':'');
+      $('eventFinancePDF').setAttribute('aria-disabled',String(!model||feeDirty||!!drafts.size));
+    }
+    function totals() {
+      if(!model)return;
+      const invalid=[...drafts.values()].some(item=>item.invalid);
+      const total=model.churches.reduce((sum,church)=>sum+(drafts.has(church.key)?cents(drafts.get(church.key).amount,true)||0:church.amount_cents),0);
+      $('eventFinanceEnteredTotal').textContent=invalid?'Check entered amounts':money(total);
+      $('eventFinanceUnsaved').textContent=drafts.size?drafts.size+' unsaved church amount'+(drafts.size===1?'':'s')+'. Save contributions to include them in received totals and the PDF.':'No unsaved church contributions.';
+      const proposed=cents(fee.value);
+      $('eventFinanceFeePreview').textContent=feeDirty?(proposed===null?'Enter a valid registration amount.':'Unsaved registration total: '+money(proposed*model.paid)+' for '+model.paid+' paid delegates.') : '';
+      controls();
+    }
+    function filterChurches() {
+      const query=normalize($('eventFinanceChurchSearch').value.trim());
+      churchRows.querySelectorAll('tr').forEach(row=>row.hidden=!normalize(row.dataset.search).includes(query));
+    }
+    function render() {
+      $('eventFinancePaid').textContent=model.paid+' / '+model.registered;
+      $('eventFinanceRegistration').textContent=money(model.registration_received_cents);
+      $('eventFinanceContributions').textContent=money(model.contributions_received_cents);
+      $('eventFinanceTotal').textContent=money(model.total_received_cents);
+      $('eventFinanceRegisteredCount').textContent=model.registered;$('eventFinancePaidCount').textContent=model.paid;
+      $('eventFinanceRegistrationTotal').textContent=money(model.registration_received_cents);
+      if(!feeDirty){fee.value=model.fee_cents===null?'':(model.fee_cents/100).toFixed(2);feeRevision=model.fee_revision;}
+      const areaRows=$('eventFinanceAreaRows');areaRows.replaceChildren();
+      for(const area of model.areas) {
+        const tr=document.createElement('tr');
+        for(const value of [area.area||'Unassigned',area.registered,area.paid,money(area.received_cents)]){const td=document.createElement('td');td.textContent=value;tr.append(td);}
+        areaRows.append(tr);
+      }
+      churchRows.replaceChildren();
+      for(const church of model.churches) {
+        const tr=document.createElement('tr');tr.dataset.search=church.area+' '+church.church;
+        const area=document.createElement('td'),name=document.createElement('td'),cell=document.createElement('td'),input=document.createElement('input');
+        area.textContent=church.area||'Unassigned';name.textContent=church.church;
+        input.type='number';input.min='0';input.max='999999999.99';input.step='0.01';input.inputMode='decimal';input.dataset.churchKey=church.key;
+        input.setAttribute('aria-label','Contribution from '+church.church+', Area '+church.area);
+        input.value=drafts.has(church.key)?drafts.get(church.key).amount:(church.amount_cents/100).toFixed(2);
+        input.addEventListener('input',()=>{
+          const amount=cents(input.value,true);
+          if(amount===church.amount_cents && !input.validity.badInput) drafts.delete(church.key);
+          else drafts.set(church.key,{key:church.key,amount:input.value,revision:drafts.get(church.key)?.revision??church.revision,invalid:amount===null||input.validity.badInput});
+          totals();
+        });
+        cell.append(input);tr.append(area,name,cell);churchRows.append(tr);
+      }
+      filterChurches();totals();
+      clearTimeout(lockTimer);
+      if(model.unlocked)lockTimer=setTimeout(()=>{model.unlocked=false;controls();status.textContent='Finance editing locked. Unlock again to save changes.';},Math.max(1,model.unlock_seconds||900)*1000);
+    }
+    refreshFinance=async()=>{
+      if(busy||loading){reload=true;return;}
+      loading=true;const expected=generation;
+      try {
+        const response=await fetch(financePanel.dataset.url,{credentials:'same-origin',cache:'no-store'});
+        if(!response.ok)throw new Error('Finance could not load. Unlock Admin and try Refresh.');
+        const result=await response.json();
+        if(expected!==generation){reload=true;return;}
+        model=result;render();
+        if(!status.textContent || status.textContent==='Open Finance to load saved amounts.')status.textContent=model.unlocked?'Finance editing is unlocked.':'Finance editing is locked. Use the website event-admin password to change amounts.';
+      }catch(failure){status.textContent=failure.message;}
+      finally {loading=false;if(reload&&!busy){reload=false;refreshFinance();}}
+    };
+    const data=values=>formData({event_key:model.event_key,...values});
+    function failed(failure) {status.textContent=failure.message;if(failure.code==='FINANCE_LOCKED'){model.unlocked=false;controls();}}
+    fee.addEventListener('input',()=>{if(!feeDirty)feeRevision=model.fee_revision;feeDirty=true;totals();});
+    $('eventFinanceFeeForm').addEventListener('submit',async event=>{
+      event.preventDefault();if(busy||!model?.unlocked||!feeDirty)return;
+      busy=true;generation++;controls();
+      try {await post(financePanel.dataset.url+'/fee',data({amount:fee.value,revision:feeRevision}));feeDirty=false;status.textContent='Registration amount saved. Receipts recalculated for all paid delegates.';}
+      catch(failure){failed(failure);}
+      finally {busy=false;await refreshFinance();controls();}
+    });
+    $('eventFinanceSaveChurches').addEventListener('click',async()=>{
+      if(busy||!model?.unlocked||!drafts.size)return;
+      busy=true;generation++;controls();
+      try {const changes=[...drafts.values()].map(({key,amount,revision})=>({key,amount,revision}));await post(financePanel.dataset.url+'/contributions',data({changes:JSON.stringify(changes)}));drafts.clear();status.textContent='Church contributions saved.';}
+      catch(failure){failed(failure);}
+      finally {busy=false;await refreshFinance();controls();}
+    });
+    $('eventFinanceUnlock').addEventListener('click',()=>{
+      $('eventFinancePassword').value='';$('eventFinanceVerifyWebsite').checked=!model.password_verified;
+      error('eventFinanceUnlockError','');unlockDialog.showModal();$('eventFinancePassword').focus();
+    });
+    $('eventFinanceUnlockClose').addEventListener('click',()=>unlockDialog.close());
+    unlockDialog.addEventListener('close',()=>{$('eventFinancePassword').value='';});
+    $('eventFinanceUnlockForm').addEventListener('submit',async event=>{
+      event.preventDefault();if(busy)return;
+      busy=true;generation++;$('eventFinanceUnlockSubmit').disabled=true;controls();error('eventFinanceUnlockError','');
+      try {
+        await post(financePanel.dataset.url+'/unlock',data({password:$('eventFinancePassword').value,verify_website:$('eventFinanceVerifyWebsite').checked?'yes':'no'}));
+        unlockDialog.close();status.textContent='Finance editing unlocked for 15 minutes.';
+      }catch(failure){error('eventFinanceUnlockError',failure.message);if(failure.code==='VERIFY_WEBSITE')$('eventFinanceVerifyWebsite').checked=true;}
+      finally {$('eventFinancePassword').value='';busy=false;$('eventFinanceUnlockSubmit').disabled=false;await refreshFinance();controls();}
+    });
+    $('eventFinanceLock').addEventListener('click',async()=>{
+      if(busy)return;busy=true;generation++;controls();
+      try {await post(financePanel.dataset.url+'/lock',data({}));status.textContent='Finance editing locked.';}
+      catch(failure){failed(failure);}
+      finally {busy=false;await refreshFinance();controls();}
+    });
+    $('eventFinanceRefresh').addEventListener('click',async()=>{
+      if(busy)return;
+      if((feeDirty||drafts.size) && !await confirmStatus('Discard unsaved Finance inputs and load the saved amounts?',{title:'Refresh Finance',button:'Discard and refresh'}))return;
+      feeDirty=false;drafts.clear();status.textContent='Finance refreshed.';await refreshFinance();
+    });
+    $('eventFinanceChurchSearch').addEventListener('input',filterChurches);
+    $('eventFinancePDF').addEventListener('click',event=>{
+      if(!model||feeDirty||drafts.size){event.preventDefault();status.textContent='Save your registration amount and church contributions before downloading the PDF.';}
+    });
+    controls();
+    window.addEventListener('pagehide',()=>clearTimeout(lockTimer));
+  }
+
   const rows = [...document.querySelectorAll('[data-attendee-row]')];
   const printSelection = new Set();
+  const releaseSelection = new Set();
+  let releaseBusy = false;
   let printBusy = false, syncPrintSelection = () => {};
   function pendingDeletions(count) {
     if (!$('eventPendingDeletionCount')) return;
@@ -369,7 +509,7 @@
       const pendingField={payment:'paid',print:'printed',release:'released'}[$('eventAdminView')?.value];
       let count = 0;
       rows.forEach(row => {
-        row.hidden = (admin && (stage==='jobs' || processed(row)!==(stage==='completed') || (pendingField && row.dataset[pendingField]==='1'))) || !normalize(row.dataset.number+' '+row.dataset.search).includes(query) || !!(area && row.dataset.area !== area);
+        row.hidden = (admin && (['jobs','finance'].includes(stage) || processed(row)!==(stage==='completed') || (pendingField && row.dataset[pendingField]==='1'))) || !normalize(row.dataset.number+' '+row.dataset.search).includes(query) || !!(area && row.dataset.area !== area);
         if (!row.hidden) count++;
       });
       const field = $('eventSort').value;
@@ -379,7 +519,76 @@
       $('eventNoResults').hidden = count !== 0;
       summary();
       syncPrintSelection();
+      syncReleaseSelection();
     }
+    const releaseEligible = row => row.dataset.paid==='1' && row.dataset.printed==='1' && row.dataset.released!=='1';
+    const visibleReleaseRows = () => rows.filter(row=>!row.hidden && releaseEligible(row));
+    function syncReleaseSelection() {
+      if (!admin) return;
+      const eligible=new Set(rows.filter(releaseEligible).map(row=>row.dataset.key));
+      for (const key of releaseSelection) if (!eligible.has(key)) releaseSelection.delete(key);
+      const visible=visibleReleaseRows(),selected=visible.filter(row=>releaseSelection.has(row.dataset.key));
+      tbody.querySelectorAll('.event-release-select').forEach(input=>{
+        input.checked=releaseSelection.has(input.value);
+        input.disabled=releaseBusy || !releaseEligible(input.closest('[data-attendee-row]'));
+      });
+      const all=$('eventReleaseSelectAll');
+      all.checked=!!visible.length && selected.length===visible.length;
+      all.indeterminate=!!selected.length && selected.length<visible.length;
+      all.disabled=releaseBusy || !visible.length;
+      $('eventReleaseSelected').disabled=releaseBusy || !selected.length;
+      $('eventReleaseSelectionCount').textContent=selected.length+' ID'+(selected.length===1?'':'s')+' selected for release';
+      document.querySelector('.event-bulk-release').hidden=['jobs','finance'].includes(stage);
+      $('eventReleaseBatchStatus').hidden=['jobs','finance'].includes(stage);
+    }
+    $('eventReleaseSelectAll')?.addEventListener('change',event=>{
+      visibleReleaseRows().forEach(row=>event.target.checked?releaseSelection.add(row.dataset.key):releaseSelection.delete(row.dataset.key));
+      syncReleaseSelection();
+    });
+    tbody.addEventListener('change',event=>{
+      if (!event.target.matches('.event-release-select')) return;
+      event.target.checked?releaseSelection.add(event.target.value):releaseSelection.delete(event.target.value);
+      syncReleaseSelection();
+    });
+    $('eventReleaseSelected')?.addEventListener('click',async()=>{
+      if (releaseBusy) return;
+      const chosen=visibleReleaseRows().filter(row=>releaseSelection.has(row.dataset.key)).map(row=>({...row.dataset}));
+      if (!chosen.length) return;
+      releaseBusy=true;syncReleaseSelection();
+      const status=$('eventReleaseBatchStatus');
+      try {
+        const names=chosen.map(person=>'#'+person.number+' · '+person.name).join('\n');
+        if (!await confirmStatus('Have you handed the physical IDs to all '+chosen.length+' selected attendees?\n\n'+names,
+            {title:'Release selected physical IDs',button:'Yes, IDs handed over'})) return;
+        let released=0;
+        const failures=[];
+        for (let index=0;index<chosen.length;index++) {
+          const person=chosen[index];
+          status.textContent='Saving release '+(index+1)+' of '+chosen.length+': #'+person.number+' · '+person.name;
+          try {
+            const result=await post(person.statusUrl,formData({field:'released',value:1,confirm:'yes',revision:person.revision}));
+            released++;releaseSelection.delete(person.key);
+            const row=rows.find(row=>row.dataset.key===person.key);
+            if (row) {
+              row.dataset.released='1';row.dataset.revision=result.revision;
+              const link=row.querySelector('.event-release-link');link.classList.add('on');link.textContent='✓ Released';
+            }
+          } catch (failure) { failures.push('#'+person.number+' '+person.name+': '+failure.message); }
+        }
+        status.textContent=released+' of '+chosen.length+' IDs released.'+(failures.length?' Not confirmed: '+failures.join('; '):'');
+      } finally {
+        // Keep retry disabled until a fresh roster arrives. The shared live
+        // refresh can skip an in-flight request or an open confirmation dialog.
+        try {
+          const response=await fetch(shell.dataset.liveUrl,{credentials:'same-origin',cache:'no-store'});
+          if(!response.ok)throw new Error('Refresh attendees before retrying.');
+          const current=await response.json();
+          if(String(current.event_id)!==shell.dataset.eventId)throw new Error('The event changed. Reload before retrying.');
+          applyProgress(current);
+        } catch(failure) {status.textContent+=' '+failure.message;}
+        finally {releaseBusy=false;filter();}
+      }
+    });
     function makeRow(person) {
       const row = document.createElement('tr');
       row.dataset.attendeeRow = '';
@@ -406,7 +615,9 @@
         const printCell=document.createElement('div');printCell.className='event-print-cell';
         const choose=document.createElement('input');choose.type='checkbox';choose.className='event-print-select';choose.value=person.key;choose.checked=printSelection.has(person.key);choose.setAttribute('aria-label','Select ID for '+person.name);
         const print = document.createElement('a');print.className='event-btn event-print-link'+(person.physical_printed?' printed':'');print.href=person.print_url;print.textContent=person.physical_printed?'\u2713 Printed':'Print';printCell.append(choose,print);cell('','','print').append(printCell);
-        const release = document.createElement('a');release.className='event-status event-release-link'+(person.released?' on':'');release.href=person.release_url;release.target='_blank';release.rel='noopener';release.textContent=person.released?'\u2713 Released':'Release / Share';cell('','','release').append(release);
+        const releaseCell=document.createElement('div');releaseCell.className='event-print-cell';
+        const releaseChoose=document.createElement('input');releaseChoose.type='checkbox';releaseChoose.className='event-release-select';releaseChoose.value=person.key;releaseChoose.checked=releaseSelection.has(person.key);releaseChoose.setAttribute('aria-label','Select ID for release to '+person.name);releaseChoose.title='Payment and physical printing must be confirmed, and the ID must not already be released.';
+        const release = document.createElement('a');release.className='event-status event-release-link'+(person.released?' on':'');release.href=person.release_url;release.target='_blank';release.rel='noopener';release.textContent=person.released?'\u2713 Released':'Release / Share';releaseCell.append(releaseChoose,release);cell('','','release').append(releaseCell);
         const details=document.createElement('button');details.type='button';details.className='event-btn secondary event-delegate-details';details.dataset.url=person.details_url;details.textContent='View details';cell('','','extra').append(details);
         const remove=document.createElement('button');remove.type='button';remove.className='event-btn danger event-delete-attendee';remove.textContent='Delete';cell('','','extra').append(remove);
       }
@@ -432,6 +643,7 @@
       select.value=selected;
       if(admin) pendingDeletions(data.pending_deletions);
       filter();
+      if($('eventFinancePanel') && !$('eventFinancePanel').hidden) refreshFinance();
     };
     document.querySelectorAll('[data-stage]').forEach(button=>button.addEventListener('click',()=>{
       stage = button.dataset.stage;
@@ -439,11 +651,15 @@
       $('eventCompletedSummary').hidden = stage!=='completed';
       if($('eventMealSummary')) $('eventMealSummary').hidden = stage!=='completed';
       if($('eventPrintJobsPanel')) $('eventPrintJobsPanel').hidden = stage!=='jobs';
-      document.querySelector('.event-roster-wrap').hidden=stage==='jobs';
+      if($('eventFinancePanel')) $('eventFinancePanel').hidden=stage!=='finance';
+      document.querySelector('.event-roster-wrap').hidden=['jobs','finance'].includes(stage);
+      document.querySelector('.event-bulk-print').hidden=stage==='finance';
+      $('eventPrintJobStatus').hidden=stage==='finance';
       let setupConfirmed=false;try{setupConfirmed=localStorage.getItem('eventPrinterFirstPrintConfirmed.v1')==='1';}catch(_){}
-      document.querySelectorAll('[data-printer-first-use]').forEach(note=>{note.hidden=stage==='jobs'||setupConfirmed;});
+      document.querySelectorAll('[data-printer-first-use]').forEach(note=>{note.hidden=['jobs','finance'].includes(stage)||setupConfirmed;});
       $('eventStageCaption').textContent = stage==='completed' ? 'completed delegates' : 'delegates for processing';
       filter();
+      if(stage==='finance') refreshFinance();
     }));
     const view=$('eventAdminView');
     if(view) {
@@ -750,28 +966,31 @@
     const states={preparing:'Preparing / printer settings open',awaiting_confirmation:'Awaiting physical print confirmation',completed:'Physical prints confirmed',cancelled:'Cancelled',failed:'Submission not confirmed',interrupted:'Interrupted — check printer'};
     function renderJobs() {
       list.replaceChildren();
-      if($('eventPrintJobsCount'))$('eventPrintJobsCount').textContent=jobs.filter(job=>job.state==='awaiting_confirmation'||job.state==='preparing'||job.state==='interrupted'||job.state==='failed').length;
-      if(!jobs.length){list.append(node('p','No print jobs yet. Select IDs and choose Print selected.','event-help'));return;}
-      const groups=new Map();jobs.forEach(job=>{if(!groups.has(job.printer))groups.set(job.printer,[]);groups.get(job.printer).push(job);});
+      const visibleJobs=jobs.filter(job=>job.items.some(item=>!item.confirmed));
+      if($('eventPrintJobsCount'))$('eventPrintJobsCount').textContent=visibleJobs.length;
+      if(!visibleJobs.length){list.append(node('p','No pending print jobs. Select IDs and choose Print selected.','event-help'));return;}
+      const groups=new Map();visibleJobs.forEach(job=>{if(!groups.has(job.printer))groups.set(job.printer,[]);groups.get(job.printer).push(job);});
       for(const [name,group] of groups){
         const section=node('section','','event-printer-group');section.append(node('h3',name));
         for(const job of group){
           const detail=document.createElement('details');detail.className='event-print-job';detail.dataset.jobKey=job.key;
           detail.open=opened.has(job.key)?opened.get(job.key):job.state!=='completed';
           detail.addEventListener('toggle',()=>opened.set(job.key,detail.open));
-          const count=job.items.filter(item=>item.confirmed).length;
-          detail.append(node('summary','Job '+job.key.slice(0,8)+' · '+job.items.length+' IDs · '+count+' confirmed · '+(states[job.state]||job.state)));
+          const pending=job.items.filter(item=>!item.confirmed);
+          detail.append(node('summary','Job '+job.key.slice(0,8)+' · '+pending.length+' ID'+(pending.length===1?'':'s')+' remaining · '+(states[job.state]||job.state)));
           detail.append(node('p',new Date(job.created_at).toLocaleString()+(job.parent_key?' · Retry of '+job.parent_key.slice(0,8):''),'event-help'),node('p',job.message,'event-help'));
           const canConfirm=['awaiting_confirmation','failed','interrupted'].includes(job.state),selected=checked.get(job.key)||new Set();checked.set(job.key,selected);
-          for(const item of job.items){
+          const pendingKeys=new Set(pending.map(item=>item.key));
+          for(const key of selected)if(!pendingKeys.has(key))selected.delete(key);
+          for(const item of pending){
             const label=node('label','','event-print-result'),input=document.createElement('input');input.type='checkbox';input.value=item.key;
-            input.checked=item.confirmed||selected.has(item.key);input.disabled=item.confirmed||!canConfirm||busyJobs.has(job.key);
-            input.addEventListener('change',()=>input.checked?selected.add(item.key):selected.delete(item.key));
-            const text=node('span','');text.append(node('strong','#'+item.number+' · '+item.name),node('small','Area '+item.area+' · '+item.church),node('small',item.confirmed?'Physical printing confirmed for this job.':'Confirm only after this physical ID prints successfully.'));
+            input.checked=selected.has(item.key);input.disabled=!canConfirm||busyJobs.has(job.key);
+            input.addEventListener('change',()=>{input.checked?selected.add(item.key):selected.delete(item.key);save.disabled=!canConfirm||busyJobs.has(job.key)||!selected.size;});
+            const text=node('span','');text.append(node('strong','#'+item.number+' · '+item.name),node('small','Area '+item.area+' · '+item.church),node('small','Confirm only after this physical ID prints successfully.'));
             label.append(input,text);detail.append(label);
           }
           const actions=node('div','','event-actions');
-          const save=node('button','Mark selected as printed','event-btn');save.type='button';save.disabled=!canConfirm||busyJobs.has(job.key);
+          const save=node('button','Mark selected as printed','event-btn');save.type='button';save.disabled=!canConfirm||busyJobs.has(job.key)||!selected.size;
           save.addEventListener('click',()=>saveJob(job));actions.append(save);
           const remaining=job.items.filter(item=>!item.confirmed).length;
           if(remaining&&job.state!=='preparing'){
@@ -938,7 +1157,7 @@
     }
     beginPrint = async keys => {
       if(printBusy || !keys.length) return;
-      printBusy=true;syncPrintSelection();error('eventGlobalError','');printMessage('Preparing '+keys.length+' ID'+(keys.length===1?'':'s')+' at 93 × 143 mm…');
+      printBusy=true;syncPrintSelection();error('eventGlobalError','');printMessage('Preparing '+keys.length+' ID'+(keys.length===1?'':'s')+' at 93 × 141 mm…');
       try {
         const data=formData({event_id:shell.dataset.eventId});keys.forEach(key=>data.append('keys',key));
         const job=await post(shell.dataset.printPrepareUrl,data);

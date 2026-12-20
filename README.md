@@ -25,7 +25,7 @@ Then use `Install.cmd`, or run `Run from source.cmd` to develop without building
 Microsoft WebView2 Runtime must be installed on the laptop.
 
 To send the software to another Windows 10/11 x64 laptop, share just
-**`dist\IOWO Offline Registration Setup 0.3.0.exe`**. This setup wizard installs the
+**`dist\IOWO Offline Registration Setup 0.3.7.exe`**. This setup wizard installs the
 application, Desktop and Start Menu shortcuts, and Windows Apps uninstall support.
 It includes Microsoft's offline WebView2 installer and installs the runtime only
 if missing. Python and a separate runtime download are not needed. No attendee
@@ -34,7 +34,7 @@ The recipient creates their own software password and signs into the website's
 event-admin account for the first event download; that step needs internet access.
 
 - **Run immediately:** open `Start IOWO Offline Registration.cmd` or
-  `dist\IOWO Offline Registration 0.3.0.exe`.
+  `dist\IOWO Offline Registration 0.3.7.exe`.
 - **Install for your Windows user:** double-click `Install.cmd`. It copies the
   executable into your user Programs folder and creates Desktop/Start Menu
   shortcuts. Administrator installation rights and a separate Python installation
@@ -62,7 +62,7 @@ Downloads show progress and can be cancelled. Installation creates a local
 recovery backup and keeps attendee records, website authorization and settings.
 Checks, downloads and installation are manual; opening the app never checks online.
 
-Install the full 0.3.0 setup once on older laptops to add this feature. Later
+Install the full 0.3.5 setup once on older laptops to add this feature. Later
 releases use the smaller in-app update package. Until a stable public release is
 published, the app reports that no public application updates are available.
 See [UPDATES.md](UPDATES.md) for release publishing and recovery details.
@@ -184,8 +184,42 @@ then configure its paper and quality settings in the Windows print dialog and ch
 Print. **Print jobs** keeps separate batches grouped by the actual printer selected
 in that dialog. The dialog runs separately so the workspace stays usable. You can
 send another batch to a different printer while the previous printer works.
+Version 0.3.5 keeps this original print workflow and uses the printer driver's
+exact 100 x 148 mm paper form after the dialog closes. The removed configurable
+Print alignment settings are ignored; the fixed 93 x 141 mm layout is retained.
+
+Version 0.3.6 keeps the native printer dialog above the desktop window while the
+workspace stays usable. It retains the corrected Epson paper-form handling.
+For bulk release, select paid, physically printed IDs using the Release checkboxes
+or the Release column's select-all checkbox, then choose **Release selected**.
+Confirm the listed names only after handing over those physical IDs. Failed or
+conflicting updates remain pending for a manual retry; sharing is unchanged.
+
+Version 0.3.7 adds the **Finance** tab beside Completed Delegates. Enter one
+registration amount per delegate in PHP. Registration receipts are calculated as
+that amount multiplied by everyone marked Paid, including paid delegates awaiting
+printing or release; the table breaks down registered/paid counts and receipts by
+area. Deleted and unfinished registrations are excluded.
+
+Church contributions list the cached church directory and additional churches
+from this event. Enter each church's total received amount; the entered total
+updates immediately. Use **Save contributions** to update saved receipts. Both
+registration and contribution amounts are stored per event on this laptop and are
+included in database backups; website transfers do not exchange these amounts.
+
+Use **Unlock editing** with the website event-admin password. On an older laptop,
+verify it once using the explicit **Verify with website now** option and an internet
+connection. Later unlocking works offline with the locally verified password; no
+password is included in source or installers. Editing locks after 15 minutes or
+when you choose Lock editing. All changes require valid admin access and reject
+concurrent overwrites. **Download PDF** exports the saved area/church breakdowns
+and totals; save any edited inputs before exporting.
 
 Check the IDs that physically printed in each job and choose **Mark selected as printed**.
+Confirmed IDs disappear immediately from Print jobs; a batch and its printer
+heading disappear when no IDs remain pending. Saved physical-print confirmations
+and job history remain in the database. A deliberate reprint is a new attempt and
+still requires its own physical confirmation.
 **Reprint remaining IDs** saves checked successes first, then opens settings for a new
 batch of the remaining IDs on the selected printer. Reprints have their own checklists,
 even when an earlier physical print was already confirmed. Job history is saved in
@@ -194,8 +228,15 @@ the runtime database; interrupted submissions are never replayed automatically.
 Print jobs. Attendee records and already saved physical-print confirmations stay
 intact. Finish or cancel any open printer settings dialog first. Pages already
 submitted to Windows may still print; stop those in the Windows printer queue.
-The existing ID renderer now prints at **93 × 143 mm**, leaving 3.5 mm on each side
-inside a centered 100 × 150 mm laminating film. Use actual size / 100% scaling.
+The existing ID renderer now prints at **93 × 141 mm** on
+**100 × 148 mm paper**, with a 0.5 mm alignment shift left and up from center.
+This places the ID 3 mm from the top/left and 4 mm from the bottom/right.
+Select that exact paper size (User Defined if needed), Portrait and actual size /
+100% scaling.
+The native helper checks the driver's accepted sheet size and printable area
+before submitting a batch; it rejects settings that would crop the ID. Trim the
+white paper border before laminating. A centered 100 × 150 mm film leaves 3.5 mm
+at the sides and 4.5 mm above and below the trimmed ID. Print and measure one first.
 Browser/phone
 printing keeps its existing manual dialog workflow. Downloads, sending a print job
 and sharing never confirm physical printing. Release still requires payment,

@@ -19,12 +19,32 @@ PRINTING
 Install your printer's Windows driver separately. Select IDs and a printer,
 choose Print selected, configure the printer, then choose Print. Open Print jobs
 beside Print selected to confirm the physical IDs that actually printed.
-IDs print at 93 x 143 mm. Use actual size / 100% scaling. This leaves 3.5 mm on
-each edge inside a centered 100 x 150 mm laminating film.
+IDs print at 93 x 141 mm on 100 x 148 mm paper. A small alignment correction
+shifts the ID 0.5 mm left and up from center: 3 mm borders at the top/left and
+4 mm at the bottom/right. Print and measure one ID to check your paper feed.
+Choose that exact paper size (User Defined if needed), Portrait and actual size /
+100% scaling in the printer properties. The app checks the driver's accepted
+paper size and printable area before submitting the batch. Trim the white paper
+border before laminating; a centered 100 x 150 mm film leaves 3.5 mm at the sides
+and 4.5 mm at the top and bottom of the trimmed ID. Print and measure one ID first.
 Cancel print removes a whole batch from Print jobs and keeps attendee records
 and saved confirmations. It does not stop pages already in the Windows queue.
 
+RELEASING IDs
+Select paid, physically printed IDs with the Release checkboxes, then choose
+Release selected. The column checkbox selects eligible IDs in the current list.
+Confirm the listed attendees only after handing over their physical IDs.
+An individual Release / Share button is also available for each attendee.
+
 YOUR DATA
+Finance contains the registration amount per delegate, paid counts and receipts
+by area, church contribution inputs and saved totals. Unlock editing using the
+website event-admin password. Verify with the website once if requested; later
+unlocks work offline. Save edited amounts before choosing Download PDF.
+Finance amounts are saved per event on this laptop and are included in backups.
+Website transfers continue to exchange attendee records and payment statuses,
+not these local finance amounts.
+
 This installation starts with no laptop records or saved website credentials.
 First event setup downloads the event's registrations after your explicit sign-in.
 Your data is stored separately in:

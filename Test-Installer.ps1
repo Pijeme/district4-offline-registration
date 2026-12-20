@@ -17,7 +17,11 @@ New-Item -ItemType Directory -Path $temporaryData -Force | Out-Null
 $dataMarker=Join-Path $temporaryData 'registration.db'
 'Synthetic recovery marker; this is not a live database.' | Set-Content -LiteralPath $dataMarker -Encoding UTF8
 $markerHash=(Get-FileHash -LiteralPath $dataMarker -Algorithm SHA256).Hash
-$testInstaller=Join-Path $projectRoot 'build\installer-test-setup.exe'
+$compiledTestInstaller=Join-Path $projectRoot 'build\installer-test-setup.exe'
+# Run copies: NSIS/Windows can briefly hold the setup image after the parent
+# exits. Keep the compiler's output path free for the update-only build below.
+$testInstaller=Join-Path $testRoot 'full-setup.exe'
+Copy-Item -LiteralPath $compiledTestInstaller -Destination $testInstaller
 $appVersion=(Get-Content -LiteralPath (Join-Path $projectRoot 'build\installer-build.json') -Raw | ConvertFrom-Json).version
 $appName="IOWO Offline Registration $appVersion.exe"
 $installedApp=Join-Path $installDirectory $appName
@@ -26,7 +30,7 @@ $shortcutPaths=@(
     (Join-Path ([Environment]::GetFolderPath('Desktop')) 'IOWO Installer Test.lnk'),
     (Join-Path ([Environment]::GetFolderPath('Programs')) 'IOWO Installer Test.lnk')
 )
-$report=[ordered]@{ok=$false;temporary_directory=$testRoot;live_data_untouched=$true}
+$report=[ordered]@{ok=$false;version=$appVersion;temporary_directory=$testRoot;live_data_untouched=$true}
 try {
     $installerProcess=Start-Process -FilePath $testInstaller -ArgumentList "/S /D=$installDirectory" -WindowStyle Hidden -Wait -PassThru
     if ($installerProcess.ExitCode -ne 0) { throw "Fresh install failed: $($installerProcess.ExitCode)" }
@@ -51,7 +55,9 @@ try {
     $compiler=Join-Path $projectRoot 'build\installer-tools\nsis-3.13\makensis.exe'
     & $compiler '/V2' "/DPROJECT_ROOT=$projectRoot" "/DAPP_VERSION=$appVersion" '/DTEST_INSTALLER' '/DUPDATE_ONLY' (Join-Path $projectRoot 'installer\IOWO-Offline.nsi')
     if ($LASTEXITCODE -ne 0) { throw 'Isolated update installer build failed.' }
-    $updateProcess=Start-Process -FilePath $testInstaller -ArgumentList "/S /D=$installDirectory" -WindowStyle Hidden -Wait -PassThru
+    $updateInstaller=Join-Path $testRoot 'update-setup.exe'
+    Copy-Item -LiteralPath $compiledTestInstaller -Destination $updateInstaller
+    $updateProcess=Start-Process -FilePath $updateInstaller -ArgumentList "/S /D=$installDirectory" -WindowStyle Hidden -Wait -PassThru
     if ($updateProcess.ExitCode -ne 0 -or (Get-FileHash -LiteralPath $installedApp -Algorithm SHA256).Hash -ne $expectedHash) { throw 'The update-only package failed.' }
     if ((Get-FileHash -LiteralPath $dataMarker -Algorithm SHA256).Hash -ne $markerHash) { throw 'Update-only installation changed synthetic data.' }
     $report['update_package_preserves_data']=$true

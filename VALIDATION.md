@@ -1,4 +1,179 @@
-# Validation — 19 December 2026
+# Validation — 20 December 2026
+
+## Version 0.3.7 Finance and PDF export
+
+- All 88 temporary-data tests pass. New finance tests cover payment counts before
+  physical print/release, exclusion of drafts/deleted registrations, exact
+  centavo arithmetic, event isolation, auth/CSRF/laptop restrictions, offline
+  unlock and explicit website verification, lock/expiry, concurrent fee edits,
+  atomic contribution conflicts, directory deduplication/history, PDF contents
+  and database backup preservation.
+- The source WebView2 walkthrough verifies the Finance tab, initially read-only
+  inputs, incorrect-password rejection, offline unlock, registration amount and
+  area totals, live entered contribution totals, saved combined receipts, PDF
+  download bytes and relocking. The two website integration copies remain identical.
+- The requested print-job cleanup is included: partially confirmed batches show
+  only remaining IDs; fully confirmed batches and empty printer groups disappear;
+  the badge tracks visible pending batches. The desktop walkthrough verifies the
+  stored confirmations/history remain intact and deliberate reprints still need
+  their own physical confirmation.
+- A release retry stays disabled until a fresh local roster is received, so an
+  immediate retry after a revision conflict uses the current attendee revision.
+- The published payload excludes runtime records, credentials and password hashes.
+  No live website exchange or physical print is used in feature testing.
+
+## Version 0.3.6 local installation: printer dialog ownership and bulk release
+
+- Following the later request to apply the source changes, the full and update
+  installers were built as 0.3.6. The packaged WebView2 walkthrough and isolated
+  install, upgrade, self-check and uninstall tests pass. The installed executable's
+  hash and version, Windows Apps entry and Desktop/Start Menu shortcuts are verified.
+  Existing registration.db and settings.json hashes are unchanged. No public
+  release was published. Program-only files from the previous installation are
+  retained in a workspace build backup.
+- A temporary native test window verifies that printer settings stay above the
+  desktop through ownership without globally always-on-top windows or disabling
+  the workspace. Cancel returns focus and never submits pages.
+- Epson Properties -> OK validates the retained 93 x 141 mm ID on 100 x 148 mm
+  paper in settings-only mode. Microsoft Print to PDF exercises Properties -> OK
+  -> Print and renders two synthetic pages with verified sheet dimensions.
+  These checks do not send anything to a physical printer.
+- All 80 regression tests pass. The source WebView2 walkthrough additionally
+  verifies release eligibility, visible-row selection, attendee names in the
+  handover confirmation, cancellation, partial revision conflicts and an explicit
+  retry. Successful releases become completed and cannot be selected again.
+- Bulk release uses the existing admin status endpoint, preserving server-side
+  payment, physical-print, handover confirmation and revision checks. No automatic
+  printing, release, website transfer or retry was added.
+
+## Version 0.3.5 minimal paper-form correction
+
+- The supplied failed-job screenshot confirms the software refuses submission
+  because it reads A4 after the Print dialog. The restored 0.3.2 helper reproduces
+  that mismatch in a read-only Epson-driver measurement; the isolated corrected
+  helper accepts the same 100 x 148 mm sheet.
+- The printer interface and fixed layout remain those of 0.3.2, with configurable
+  alignment removed. Only the driver paper-form selection and post-dialog sheet
+  handoff are corrected. No saved calibration or attendee data is changed.
+- The corrected restored routine renders two synthetic pages using Microsoft
+  Print to PDF, with page count and actual 100 x 148 mm MediaBox dimensions
+  verified. No physical printing is performed by the tests.
+
+## Requested rollback to pre-alignment 0.3.2
+
+- The exact archived 0.3.2 executable and original full installer were verified
+  against their recorded SHA-256 hashes and reinstalled. Desktop/Start Menu
+  shortcuts and Windows Apps registration point to 0.3.2. Runtime data is kept.
+- Native helper, printer scripts/styles and templates are byte-for-byte restored
+  from that executable. Reconstructed app.py and launcher.py code matches the
+  archived compiled modules, including the original printing functions.
+- Configurable Print alignment, saved-position overrides and the subsequent
+  dialog/paper handoff changes are removed from the active code. Existing saved
+  settings and extra checklist metadata remain in runtime storage and are ignored
+  by this version. All 77 pre-alignment regression tests pass with temporary data.
+- The small update package also contains the original 0.3.2 executable. The
+  original full installer is retained unchanged. Close any newer app window
+  completely and reopen the Desktop shortcut to run the restored program.
+
+The sections below record earlier builds and are historical after this rollback.
+
+## Version 0.3.4 accepted printer settings and real rendering
+
+- The supplied recording shows Convention/User-Defined selected and both OK
+  buttons accepted, followed by the driver's A4 mismatch error. A read-only
+  check of the latest tracked job confirms no pages were submitted.
+- The confirmed Epson dialog path now validates the 100 x 148 mm document
+  sheet after OK. The driver advertises its own exact paper identifier; custom
+  identifiers differ across drivers and are chosen from advertised forms.
+- The actual PrintPage/PrintDocument path produces two synthetic PDF pages,
+  whose page count and 100 x 148 mm MediaBox dimensions are checked. This uses
+  Microsoft Print to PDF only; no physical Epson page is submitted by tests.
+- Out-of-margin errors now list usable signed offsets so a saved position can
+  be corrected explicitly. No automatic reprint or saved-position change occurs.
+- All 83 regression tests pass. The packaged interface and isolated full/update
+  installer checks pass. The installed Desktop executable and shortcuts now
+  point to verified 0.3.4; runtime attendee data, jobs and alignment are preserved.
+  Video-review tools and extracted frames are excluded from the application.
+  The online update feed has not been changed by this local correction.
+
+## Version 0.3.3 printer dialog, alignment and confirmed-job cleanup
+
+- All 82 regression tests pass, including rejection of a missing native window
+  owner without opening a print dialog or submitting pages.
+- The source WebView2 walkthrough passes real Desktop-handle propagation to
+  printer requests, partial-confirmation removal, persistence after a page reload,
+  disappearance of fully confirmed batches and retention of database history.
+  Other-printer batches remain independent. Print size and paper remain 93 x
+  141 mm and 100 x 148 mm; default placement remains -0.5 mm left/up.
+- The real standard native Windows dialog passes ownership, stacking above the
+  main window, main-workspace enablement, no global always-on-top, cancellation
+  without submission and focus-return checks. The newer separately hosted
+  Windows 11 print window is avoided so the visible dialog honors ownership.
+- Alignment tests cover arrows, dragging, save/reload persistence, separate
+  printer positions, blocking unsaved-position printing, invalid/non-finite
+  positions and local-admin/CSRF access. Batch settings are frozen, and native
+  layout tests resolve the actual selected printer's position or its default.
+  Only local app settings change; no driver preferences or event records change.
+- The packaged WebView2 walkthrough passes every alignment and job-cleanup
+  check; bundled helper/UI files match source and exclude runtime settings,
+  attendee databases and private keys. Both installer branches and synthetic
+  update/rollback checks pass. The installed Desktop app now reports 0.3.3,
+  matches the tested executable hash, and has verified Desktop/Start Menu
+  shortcuts and Windows Apps registration. Existing runtime data was untouched.
+  This release is built locally and has not been published to the update feed.
+
+## Version 0.3.2 print-position correction
+
+- All 77 temporary-data/native-layout tests pass. An explicit -0.5 mm horizontal
+  and vertical correction moves the entire ID left/up without changing its
+  93 x 141 mm artwork size, PNG DPI or 100 x 148 mm paper. Target borders are
+  3 mm top/left and 4 mm bottom/right. The native payload and both browser print
+  paths use that placement. No registration record or QR content is changed.
+- Tests verify the adjusted bounds and increased right/bottom clearance, reject
+  non-finite offsets and reject movements that would cross hardware margins.
+  Native per-page failures describe a stopped print and preserve the instruction
+  to confirm only IDs that actually printed, including partial batches.
+- The website integration copies remain byte-identical. No physical paper was
+  printed or global printer preferences changed during these checks. A physical
+  test print is required to confirm this adjustment against the operator's feed.
+- The packaged WebView2 walkthrough verifies both the ID/paper dimensions and
+  the -0.5 mm native offsets, along with print jobs, physical confirmations and
+  existing action filters/manual transfers. Bundled helper, styles and templates
+  match source; runtime attendee data, settings and private keys are absent.
+- Both 0.3.2 installer branches pass isolated installation, upgrade, self-test
+  and removal checks. The real Desktop installation now reports 0.3.2, its
+  executable matches the tested hash, and Desktop/Start Menu shortcuts and
+  Windows Apps entries point to it. A copy of the previous program is retained;
+  live runtime data was not accessed. This build has not been published online.
+
+## Version 0.3.1 print-size correction
+
+- All 74 tests pass (73 in the full suite, then all ten native-layout checks
+  including the added Windows PDF measurement regression). The browser page,
+  native payload and exported
+  PNG metadata distinguish the 93 x 141 mm ID from its 100 x 148 mm paper, with
+  3.5 mm borders. The existing artwork and QR composition are retained.
+- Native layout tests cover exact centering, printer-unit rounding, precise
+  device offsets, wrong paper, landscape, invalid geometry and margins that
+  would crop the artwork. They reproduce rejection of the previous 93 x 143 mm
+  sheet/ID layout and of a 143 mm ID on a 148 mm sheet with 3 mm hardware margins.
+- Read-only checks of the real helper accept a custom 100 x 148 mm measurement
+  context from Microsoft Print to PDF. The installed Epson L1300 retains an A4
+  context when assigned only a managed custom PaperSize; preflight rejects this
+  and requests the exact User Defined sheet size in printer properties.
+  The helper uses the page-specific, one-argument CreateMeasurementGraphics
+  overload: .NET Framework's two-argument overload measures default settings.
+  No physical page was printed and no global printer preferences were saved.
+- Website integration copies remain identical. Registration identities, transfer
+  rules and manual physical-print/release confirmations are unchanged.
+- The packaged WebView2 walkthrough passes the 93 x 141 mm ID / 100 x 148 mm
+  paper payload, printer selection, print jobs, cancel/retry, manual confirmations,
+  pending-action filters and manual transfers/updates. Bundled helper, styles,
+  scripts and templates match source. Runtime records and private keys are absent.
+- Both installer branches pass isolated install, upgrade, installed-app self-test
+  and uninstall checks. The test executes separate setup copies so Windows file
+  locks cannot block rebuilding the update package. Synthetic update success,
+  installer-failure rollback and wrong-version rollback checks also pass.
 
 ## Version 0.3.0 application updates
 

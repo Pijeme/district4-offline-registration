@@ -13,7 +13,7 @@
     {id:'firewall',title:'Allow phone connections',description:'Windows must allow local phones to reach the registration server. Configure the rule, approve the Windows prompt, then verify.'},
     {id:'phone',title:'Prepare & test a phone',description:'Join the selected network, open registration, and allow camera access. Try registration and a photo on one phone. Connection help includes advanced certificate setup if needed.'},
     {id:'backup',title:'Prepare backups',description:'Choose a backup folder, preferably on a separate drive, and create a backup. Use Diagnostics to select a verified backup for restoration.'},
-    {id:'printer',title:'Connect printer',description:'Optional until printing is needed. Connect the Epson L1300, install its driver, and test your existing 93 × 143 mm printing settings.'},
+    {id:'printer',title:'Connect printer',description:'Optional until printing is needed. Connect the Epson L1300, install its driver, and test a 93 × 141 mm ID on 100 × 148 mm paper.'},
     {id:'sync',title:'Website synchronization',description:'Optional for local registration. Before exchanging records, deploy the website integration and authorize this laptop. Downloads and uploads run only when you choose them.'}
   ];
   async function post(path,data={}) {

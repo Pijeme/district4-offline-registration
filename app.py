@@ -24,6 +24,7 @@ import uuid
 import zipfile
 from contextlib import closing, contextmanager
 from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal, InvalidOperation
 from functools import wraps
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -42,7 +43,9 @@ DEFAULT_DATA = Path(os.environ.get('IOWO_DATA_DIR') or
 PH_TZ = timezone(timedelta(hours=8))
 CCM_BASE_URL = 'https://iowod4tool.coresite.pro/ccm'
 EVENT_TYPES = ('District Convention', 'Youth Convention')
-EVENT_PRINT_WIDTH_MM, EVENT_PRINT_HEIGHT_MM = 93, 143
+EVENT_PRINT_WIDTH_MM, EVENT_PRINT_HEIGHT_MM = 93, 141
+EVENT_PAPER_WIDTH_MM, EVENT_PAPER_HEIGHT_MM = 100, 148
+EVENT_PRINT_OFFSET_X_MM, EVENT_PRINT_OFFSET_Y_MM = -0.5, -0.5
 EVENT_HARVEST_THEME = 'The Urgent Call For The Great Harvest'
 EVENT_HARVEST_SCRIPTURE = 'Matt. 9:35–38'
 EVENT_HARVEST_TEMPLATE = 'event/harvest-convention-2026-template.png'
@@ -202,6 +205,14 @@ def initialize_storage():
                 key TEXT PRIMARY KEY, event_id INTEGER NOT NULL, printer TEXT NOT NULL,
                 state TEXT NOT NULL, items_json TEXT NOT NULL, created_at TEXT NOT NULL,
                 message TEXT NOT NULL DEFAULT '', parent_key TEXT NOT NULL DEFAULT '');
+            CREATE TABLE IF NOT EXISTS offline_event_finance (
+                event_key TEXT PRIMARY KEY, fee_cents INTEGER NOT NULL CHECK(fee_cents>=0),
+                revision INTEGER NOT NULL DEFAULT 1, updated_at TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS offline_church_contributions (
+                event_key TEXT NOT NULL, church_key TEXT NOT NULL, area TEXT NOT NULL,
+                church TEXT NOT NULL, amount_cents INTEGER NOT NULL CHECK(amount_cents>=0),
+                revision INTEGER NOT NULL DEFAULT 1, updated_at TEXT NOT NULL,
+                PRIMARY KEY(event_key,church_key));
         ''')
 
         db.commit()
@@ -1169,6 +1180,196 @@ def event_image(key,side):
 
 
 
+def finance_event():
+    require_laptop()
+    if not event_admin():abort(403)
+    if request.method=='POST':event_guard(admin=True)
+    event=event_current()
+    if not event:abort(404,'Complete Website event setup first.')
+    if request.method=='POST' and request.form.get('event_key')!=event['key']:
+        abort(409,'The active event changed. Reload Finance before saving.')
+    return event
+
+
+def finance_password_cached(settings=None):
+    settings=settings or load_settings()
+    return bool(settings.get('website_admin_password_hash') and
+                settings.get('website_admin_password_origin')==settings.get('website_url','').rstrip('/'))
+
+
+def finance_unlocked(event):
+    settings=load_settings()
+    revision=hashlib.sha256(settings.get('website_admin_password_hash','').encode()).hexdigest()
+    return bool(finance_password_cached(settings) and session.get('finance_until',0)>time.time() and
+                session.get('finance_event')==event['key'] and session.get('finance_password_revision')==revision)
+
+
+def finance_money(value, blank_zero=False):
+    value=str(value).strip()
+    if not value and blank_zero:return 0
+    if len(value)>16 or not re.fullmatch(r'(?:\d+(?:\.\d{1,2})?|\.\d{1,2})',value):
+        raise ValueError('Enter a non-negative amount with at most two decimal places.')
+    try:cents=int(Decimal(value)*100)
+    except (InvalidOperation,ValueError,OverflowError):raise ValueError('Enter a valid amount.') from None
+    if cents>99_999_999_999:raise ValueError('The amount is too large.')
+    return cents
+
+
+def finance_churches(event):
+    """Church identity survives pastor changes and duplicate directory entries."""
+    db=get_db();churches={}
+    def add(area,church):
+        area,church=' '.join((area or '').split()),' '.join((church or '').split())
+        if not church or church.casefold()=='area overseer':return
+        key=hashlib.sha256(exchange.canonical([area.casefold(),church.casefold()]).encode()).hexdigest()
+        churches.setdefault(key,dict(key=key,area=area,church=church,amount_cents=0,revision=0))
+    for row in db.execute("SELECT age,sex FROM sheet_accounts_cache WHERE LOWER(TRIM(position))='pastor'"):
+        add(row['age'],row['sex'])
+    for row in db.execute("SELECT DISTINCT area,church FROM event_attendees WHERE event_id=? AND complete=1 AND deleted_at=''",(event['id'],)):
+        add(row['area'],row['church'])
+    for row in db.execute('SELECT * FROM offline_church_contributions WHERE event_key=?',(event['key'],)):
+        # Saved contributions remain visible even if the directory later changes.
+        churches[row['church_key']]=dict(key=row['church_key'],area=row['area'],church=row['church'],
+                                       amount_cents=row['amount_cents'],revision=row['revision'])
+    return sorted(churches.values(),key=lambda row:(not row['area'].isdigit(),int(row['area']) if row['area'].isdigit() else row['area'].casefold(),row['church'].casefold()))
+
+
+def finance_snapshot(event):
+    db=get_db()
+    saved=db.execute('SELECT * FROM offline_event_finance WHERE event_key=?',(event['key'],)).fetchone()
+    fee=saved['fee_cents'] if saved else None
+    areas=[dict(row) for row in db.execute('''SELECT area,COUNT(*) registered,
+        SUM(CASE WHEN paid=1 THEN 1 ELSE 0 END) paid,
+        SUM(CASE WHEN paid=1 AND physical_printed=1 AND released=1 THEN 1 ELSE 0 END) completed
+        FROM event_attendees WHERE event_id=? AND complete=1 AND deleted_at='' GROUP BY area''',(event['id'],))]
+    areas.sort(key=lambda row:(not row['area'].isdigit(),int(row['area']) if row['area'].isdigit() else row['area'].casefold()))
+    for area in areas:area['received_cents']=area['paid']*fee if fee is not None else None
+    paid=sum(area['paid'] for area in areas)
+    churches=finance_churches(event)
+    contributions=sum(church['amount_cents'] for church in churches)
+    registration=paid*fee if fee is not None else None
+    return dict(ok=True,event_key=event['key'],event_name=event['name'],currency='PHP',fee_cents=fee,
+        fee_revision=saved['revision'] if saved else 0,areas=areas,churches=churches,
+        registered=sum(area['registered'] for area in areas),paid=paid,
+        registration_received_cents=registration,contributions_received_cents=contributions,
+        total_received_cents=registration+contributions if registration is not None else None,
+        password_verified=finance_password_cached(),unlocked=finance_unlocked(event),
+        unlock_seconds=max(0,int(session.get('finance_until',0)-time.time())))
+
+
+@app.get('/event-registration/admin/finance')
+def event_finance():
+    event=finance_event();db=get_db();db.execute('BEGIN')
+    try:return jsonify(finance_snapshot(event))
+    finally:db.rollback()
+
+
+@app.post('/event-registration/admin/finance/unlock')
+def event_finance_unlock():
+    event=finance_event();event_limit('finance-unlock',5,900)
+    password=request.form.get('password','')
+    if not password or len(password)>256:raise ValueError('Enter the website event-admin password.')
+    if request.form.get('verify_website')=='yes':
+        # This explicit button action alone may contact the website. Enrolment
+        # verifies its current password without downloading or uploading records.
+        authorize_website(load_settings().get('website_url',''),password)
+    settings=load_settings()
+    if not finance_password_cached(settings):
+        return jsonify(ok=False,code='VERIFY_WEBSITE',error='Verify the website password once with an internet connection before offline finance editing.'),403
+    if not check_password_hash(settings['website_admin_password_hash'],password):
+        return jsonify(ok=False,error='Incorrect website event-admin password.'),403
+    session.update(finance_event=event['key'],finance_until=time.time()+900,
+        finance_password_revision=hashlib.sha256(settings['website_admin_password_hash'].encode()).hexdigest())
+    return jsonify(ok=True,unlocked=True)
+
+
+@app.post('/event-registration/admin/finance/lock')
+def event_finance_lock():
+    finance_event()
+    for field in ('finance_event','finance_until','finance_password_revision'):session.pop(field,None)
+    return jsonify(ok=True,unlocked=False)
+
+
+@app.post('/event-registration/admin/finance/fee')
+def event_finance_fee():
+    event=finance_event()
+    if not finance_unlocked(event):return jsonify(ok=False,code='FINANCE_LOCKED',error='Unlock Finance with the website password before saving.'),403
+    cents=finance_money(request.form.get('amount',''));revision=request.form.get('revision',type=int)
+    db=get_db();db.execute('BEGIN IMMEDIATE')
+    old=db.execute('SELECT revision FROM offline_event_finance WHERE event_key=?',(event['key'],)).fetchone()
+    if revision!=(old['revision'] if old else 0):
+        db.rollback();return jsonify(ok=False,error='The registration amount changed in another window. Refresh Finance before saving.'),409
+    db.execute('''INSERT INTO offline_event_finance VALUES (?,?,1,?) ON CONFLICT(event_key) DO UPDATE SET
+        fee_cents=excluded.fee_cents,revision=revision+1,updated_at=excluded.updated_at''',(event['key'],cents,utc_now_iso()))
+    db.commit()
+    return jsonify(ok=True,revision=revision+1,fee_cents=cents)
+
+
+@app.post('/event-registration/admin/finance/contributions')
+def event_finance_contributions():
+    event=finance_event()
+    if not finance_unlocked(event):return jsonify(ok=False,code='FINANCE_LOCKED',error='Unlock Finance with the website password before saving.'),403
+    try:changes=json.loads(request.form.get('changes',''))
+    except (ValueError,TypeError):raise ValueError('Send the edited church contributions.') from None
+    if not isinstance(changes,list) or not 1<=len(changes)<=2000:raise ValueError('Select between 1 and 2000 church amounts to save.')
+    db=get_db();db.execute('BEGIN IMMEDIATE')
+    churches={church['key']:church for church in finance_churches(event)};prepared=[];seen=set()
+    for change in changes:
+        if not isinstance(change,dict) or not isinstance(change.get('key'),str) or change['key'] not in churches or change['key'] in seen:
+            raise ValueError('A church is unavailable or duplicated. Refresh Finance before saving.')
+        church=churches[change['key']];seen.add(change['key'])
+        if type(change.get('revision')) is not int or change['revision']!=church['revision']:
+            db.rollback();return jsonify(ok=False,error='A church amount changed in another window. Refresh Finance before saving. No contributions were changed.'),409
+        prepared.append((church,finance_money(change.get('amount',''),blank_zero=True)))
+    for church,cents in prepared:
+        db.execute('''INSERT INTO offline_church_contributions VALUES (?,?,?,?,?,1,?)
+            ON CONFLICT(event_key,church_key) DO UPDATE SET amount_cents=excluded.amount_cents,
+            revision=revision+1,updated_at=excluded.updated_at''',
+            (event['key'],church['key'],church['area'],church['church'],cents,utc_now_iso()))
+    db.commit()
+    return jsonify(ok=True,saved=len(prepared))
+
+
+@app.get('/event-registration/admin/finance/report.pdf')
+def event_finance_pdf():
+    from html import escape
+    from reportlab.lib import colors
+    from reportlab.lib.pagesizes import A4
+    from reportlab.lib.styles import getSampleStyleSheet
+    from reportlab.platypus import SimpleDocTemplate,Paragraph,Spacer,LongTable,TableStyle
+    event=finance_event();db=get_db();db.execute('BEGIN')
+    try:data=finance_snapshot(event)
+    finally:db.rollback()
+    body=io.BytesIO();styles=getSampleStyleSheet()
+    def text(value):return Paragraph(escape(str(value)),styles['BodyText'])
+    def money(value):return 'PHP '+format(Decimal(value)/100,',.2f') if value is not None else 'Not set'
+    story=[Paragraph('Event finance report',styles['Title']),text(data['event_name']),
+           text('Generated '+utc_now().astimezone(PH_TZ).strftime('%d %B %Y, %I:%M %p')),
+           Spacer(1,14),Paragraph('Registration fees',styles['Heading2']),
+           text('Amount per delegate: '+money(data['fee_cents'])),text('Paid delegates: '+str(data['paid'])+' of '+str(data['registered'])),
+           text('Registration received: '+money(data['registration_received_cents'])),
+           text('Calculated from all paid delegates, including those awaiting printing or release.'),Spacer(1,10)]
+    def table(rows,widths):
+        result=LongTable([[text(cell) for cell in row] for row in rows],colWidths=widths,repeatRows=1,hAlign='LEFT')
+        result.setStyle(TableStyle([('BACKGROUND',(0,0),(-1,0),colors.HexColor('#e9eef5')),
+            ('VALIGN',(0,0),(-1,-1),'TOP'),('GRID',(0,0),(-1,-1),.4,colors.HexColor('#ccd5e1')),
+            ('LEFTPADDING',(0,0),(-1,-1),7),('RIGHTPADDING',(0,0),(-1,-1),7),
+            ('TOPPADDING',(0,0),(-1,-1),6),('BOTTOMPADDING',(0,0),(-1,-1),6)]))
+        return result
+    area_rows=[['Area','Registered','Paid','Registration received']]+[[row['area'] or 'Unassigned',row['registered'],row['paid'],money(row['received_cents'])] for row in data['areas']]
+    area_rows.append(['Total',data['registered'],data['paid'],money(data['registration_received_cents'])])
+    story.extend([table(area_rows,[70,95,65,275]),Spacer(1,18),Paragraph('Church contributions',styles['Heading2'])])
+    church_rows=[['Area','Church','Contribution received']]+[[row['area'] or 'Unassigned',row['church'],money(row['amount_cents'])] for row in data['churches']]
+    church_rows.append(['','Total church contributions',money(data['contributions_received_cents'])])
+    story.extend([table(church_rows,[65,280,160]),Spacer(1,15),
+        Paragraph('Total received: '+money(data['total_received_cents']),styles['Heading2']),
+        text('Saved laptop finance entries only. Unsaved inputs are excluded. Registration totals use the current per-delegate amount.')])
+    document=SimpleDocTemplate(body,pagesize=A4,rightMargin=45,leftMargin=45,topMargin=40,bottomMargin=40)
+    document.build(story)
+    return send_file(io.BytesIO(body.getvalue()),mimetype='application/pdf',as_attachment=True,
+                     download_name='District4-Finance-'+utc_now().astimezone(PH_TZ).strftime('%Y-%m-%d')+'.pdf')
+
+
 @app.post('/event-registration/admin/status/<key>')
 def event_status(key):
     event_guard(admin=True)
@@ -1253,13 +1454,20 @@ def event_print_prepare():
             raise
         return jsonify(ok=True,job_key=job_key)
     document = render_template_string('''<!doctype html><html><head><meta charset="utf-8"><title>Event IDs</title>
-        <style>@page{size:{{ width }}mm {{ height }}mm;margin:0}
+        <style>@page{size:{{ paper_width }}mm {{ paper_height }}mm;margin:{{ top }}mm {{ right }}mm {{ bottom }}mm {{ left }}mm}
         html,body{margin:0;padding:0;width:{{ width }}mm;line-height:0}
         img{display:block;width:{{ width }}mm;height:{{ height }}mm;object-fit:fill;break-inside:avoid;break-after:page;page-break-after:always;print-color-adjust:exact;-webkit-print-color-adjust:exact}
         img:last-child{break-after:auto;page-break-after:auto}</style></head><body>
         {% for item in items %}<img src="{{ item.image_url }}" alt="ID for {{ item.name }}">{% endfor %}</body></html>''',
-        items=items,width=EVENT_PRINT_WIDTH_MM,height=EVENT_PRINT_HEIGHT_MM)
-    return jsonify(ok=True,items=items,html=document,width_mm=EVENT_PRINT_WIDTH_MM,height_mm=EVENT_PRINT_HEIGHT_MM)
+        items=items,width=EVENT_PRINT_WIDTH_MM,height=EVENT_PRINT_HEIGHT_MM,
+        paper_width=EVENT_PAPER_WIDTH_MM,paper_height=EVENT_PAPER_HEIGHT_MM,
+        left=(EVENT_PAPER_WIDTH_MM-EVENT_PRINT_WIDTH_MM)/2+EVENT_PRINT_OFFSET_X_MM,
+        top=(EVENT_PAPER_HEIGHT_MM-EVENT_PRINT_HEIGHT_MM)/2+EVENT_PRINT_OFFSET_Y_MM,
+        right=(EVENT_PAPER_WIDTH_MM-EVENT_PRINT_WIDTH_MM)/2-EVENT_PRINT_OFFSET_X_MM,
+        bottom=(EVENT_PAPER_HEIGHT_MM-EVENT_PRINT_HEIGHT_MM)/2-EVENT_PRINT_OFFSET_Y_MM)
+    return jsonify(ok=True,items=items,html=document,width_mm=EVENT_PRINT_WIDTH_MM,height_mm=EVENT_PRINT_HEIGHT_MM,
+        paper_width_mm=EVENT_PAPER_WIDTH_MM,paper_height_mm=EVENT_PAPER_HEIGHT_MM,
+        offset_x_mm=EVENT_PRINT_OFFSET_X_MM,offset_y_mm=EVENT_PRINT_OFFSET_Y_MM)
 
 
 def run_print_job(application, key, handler):
@@ -1282,7 +1490,9 @@ def run_print_job(application, key, handler):
                     path.write_bytes(event_render_id(event,person,event_asset_path(person['photo']).read_bytes()))
                     paths.append(str(path))
                 result=handler(dict(printer=row['printer'],images=paths,title='IOWO IDs '+key[:8],
-                    width_mm=EVENT_PRINT_WIDTH_MM,height_mm=EVENT_PRINT_HEIGHT_MM),directory)
+                    width_mm=EVENT_PRINT_WIDTH_MM,height_mm=EVENT_PRINT_HEIGHT_MM,
+                    paper_width_mm=EVENT_PAPER_WIDTH_MM,paper_height_mm=EVENT_PAPER_HEIGHT_MM,
+                    offset_x_mm=EVENT_PRINT_OFFSET_X_MM,offset_y_mm=EVENT_PRINT_OFFSET_Y_MM),directory)
                 state='cancelled' if result.get('cancelled') else 'awaiting_confirmation' if result.get('ok') else 'failed'
                 message='Confirm only the physical IDs that printed successfully.' if state=='awaiting_confirmation' else result.get('error') or 'Printing cancelled. No physical printing was confirmed.'
                 get_db().execute('UPDATE offline_print_jobs SET printer=?,state=?,message=? WHERE key=?',
@@ -1619,7 +1829,9 @@ def authorize_website(address,password):
     token=result.get('access_token','')
     if not isinstance(token,str) or not re.fullmatch(r'[a-f0-9]{64}',token):
         raise ValueError('The website did not return valid laptop authorization.')
-    settings.update(website_url=address,website_token=token)
+    settings.update(website_url=address,website_token=token,
+                    website_admin_password_hash=generate_password_hash(password),
+                    website_admin_password_origin=address)
     save_settings(settings)
     audit('website_authorized');get_db().commit()
 

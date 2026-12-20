@@ -38,7 +38,7 @@ capture. Upload the missing artwork in the event editor before printing.
 The bundled Harvest PNG also supplies a fallback
 if its saved copy in `event_assets` is missing.
 
-The renderer exports 1000 × 1500 PNGs for the fixed 93 × 143 mm print layout.
+The renderer exports 1000 × 1500 PNGs for the fixed 93 × 141 mm print layout.
 The print document and PNG DPI metadata both specify that physical size; no
 editable width control is shown. Bulk print uses one ID per page and asks staff
 which physical prints succeeded before setting their printed status.
