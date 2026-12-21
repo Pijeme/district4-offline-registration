@@ -27,6 +27,21 @@ jobs:
           $env:TMP = $env:RUNNER_TEMP
           New-Item -ItemType Directory -Path build -Force | Out-Null
           .\tests\Test-AppUpdateHandoff.ps1
+          $tools = New-Item -ItemType Directory -Path 'build/installer-tools' -Force
+          $archive = Join-Path $tools.FullName 'nsis-3.13.zip'
+          $expected = 'BA63DFFC4410EE89193E1CB5A41989991BD77C61068DA17E3156D136B7B0B3D8'
+          $urls = @(
+            'https://downloads.sourceforge.net/project/nsis/NSIS%203/3.13/nsis-3.13.zip',
+            'https://sourceforge.net/projects/nsis/files/NSIS%203/3.13/nsis-3.13.zip/download',
+            'https://downloads.sourceforge.net/project/nsis/NSIS%203/3.13/nsis-3.13.zip?use_mirror=pilotfiber',
+            'https://downloads.sourceforge.net/project/nsis/NSIS%203/3.13/nsis-3.13.zip?use_mirror=netix'
+          )
+          foreach ($url in $urls) {
+            curl.exe --fail --location --silent --show-error --max-time 25 --output $archive $url
+            if (!$LASTEXITCODE -and (Get-FileHash $archive -Algorithm SHA256).Hash -eq $expected) { break }
+            Remove-Item $archive -Force -ErrorAction SilentlyContinue
+          }
+          if (!(Test-Path $archive)) { throw 'Unable to retrieve the pinned NSIS compiler archive.' }
           .\Build-Installer.ps1 -RebuildApp
           .\Test-Installer.ps1
           $report = Join-Path $env:RUNNER_TEMP 'desktop-smoke.json'
