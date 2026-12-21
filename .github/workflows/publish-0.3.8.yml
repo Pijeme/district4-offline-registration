@@ -23,6 +23,7 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           .venv\Scripts\python.exe -m unittest discover -s tests -v
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory -Path build -Force | Out-Null
           .\tests\Test-AppUpdateHandoff.ps1
           .\Build-Installer.ps1 -RebuildApp
           .\Test-Installer.ps1
