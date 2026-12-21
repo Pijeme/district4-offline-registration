@@ -5,86 +5,27 @@ on:
 permissions:
   contents: write
 jobs:
-  release:
-    runs-on: windows-2025
-    timeout-minutes: 40
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.13'
-      - name: Run Windows source and handoff tests
-        shell: powershell
-        run: |
-          $ErrorActionPreference = 'Stop'
-          python -m venv .venv
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          .venv\Scripts\python.exe -m pip install -r requirements-build.txt
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          .venv\Scripts\python.exe -m unittest discover -s tests -v
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          $env:TEMP = $env:RUNNER_TEMP
-          $env:TMP = $env:RUNNER_TEMP
-          New-Item -ItemType Directory -Path build -Force | Out-Null
-          .\tests\Test-AppUpdateHandoff.ps1
-      - name: Package Windows installers
-        timeout-minutes: 12
-        shell: powershell
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $tools = New-Item -ItemType Directory -Path 'build/installer-tools' -Force
-          $archive = Join-Path $tools.FullName 'nsis-3.13.zip'
-          $expected = 'BA63DFFC4410EE89193E1CB5A41989991BD77C61068DA17E3156D136B7B0B3D8'
-          $urls = @(
-            'https://downloads.sourceforge.net/project/nsis/NSIS%203/3.13/nsis-3.13.zip',
-            'https://sourceforge.net/projects/nsis/files/NSIS%203/3.13/nsis-3.13.zip/download',
-            'https://downloads.sourceforge.net/project/nsis/NSIS%203/3.13/nsis-3.13.zip?use_mirror=pilotfiber',
-            'https://downloads.sourceforge.net/project/nsis/NSIS%203/3.13/nsis-3.13.zip?use_mirror=netix'
-          )
-          foreach ($url in $urls) {
-            curl.exe --fail --location --silent --show-error --max-time 25 --output $archive $url
-            if (!$LASTEXITCODE -and (Get-FileHash $archive -Algorithm SHA256).Hash -eq $expected) { break }
-            Remove-Item $archive -Force -ErrorAction SilentlyContinue
-          }
-          if (!(Test-Path $archive)) { throw 'Unable to retrieve the pinned NSIS compiler archive.' }
-          $prereqs = New-Item -ItemType Directory -Path 'build/installer-prerequisites' -Force
-          $runtime = Join-Path $prereqs.FullName 'MicrosoftEdgeWebView2RuntimeInstallerX64.exe'
-          curl.exe --fail --location --silent --show-error --max-time 150 --retry 2 --output $runtime 'https://go.microsoft.com/fwlink/?linkid=2124701'
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          .\Build-Installer.ps1 -RebuildApp
-      - name: Test installer and packaged application
-        timeout-minutes: 7
-        shell: powershell
-        run: |
-          $ErrorActionPreference = 'Stop'
-          .\Test-Installer.ps1
-          Get-Content 'build/installer-validation.json'
-          $report = Join-Path $env:RUNNER_TEMP 'desktop-smoke.json'
-          $app = Start-Process -FilePath 'dist\IOWO Offline Registration 0.3.8.exe' -ArgumentList "--desktop-smoke-test --report `"$report`"" -PassThru
-          if (!$app.WaitForExit(120000)) { Stop-Process -Id $app.Id -Force; throw 'Packaged desktop smoke test timed out.' }
-          if (Test-Path $report) { Get-Content $report }
-          if ($app.ExitCode -ne 0 -or -not (Get-Content -Raw $report | ConvertFrom-Json).ok) { throw 'Packaged desktop smoke test failed.' }
-      - name: Publish verified update
-        shell: pwsh
+      - name: Verify and publish tested draft
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          BUILT_COMMIT: ab4d2687fc4da5ad69a9559fba1f7976660c030f
         run: |
-          $ErrorActionPreference = 'Stop'
-          $tag = 'v0.3.8'
-          $update = 'dist/IOWO-Offline-Registration-Update.exe'
-          $setup = 'dist/IOWO Offline Registration Setup 0.3.8.exe'
-          gh release view $tag --json isDraft,assets 2>$null
-          if (!$LASTEXITCODE) { throw 'A release already exists for v0.3.8. Verify it before retrying publication.' }
-          gh release create $tag --target $env:GITHUB_SHA --draft --title 'IOWO Offline Registration 0.3.8' --notes 'Finance opens for editing after laptop Admin sign-in. Mobile Releasing can scan existing printed ID QR codes over the local connection.'
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          gh release upload $tag $update $setup
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          $release = gh api "repos/$env:GITHUB_REPOSITORY/releases/tags/$tag" | ConvertFrom-Json
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          foreach ($file in @($update, $setup)) {
-            $asset = $release.assets | Where-Object name -eq (Split-Path -Leaf $file)
-            $digest = 'sha256:' + (Get-FileHash -Algorithm SHA256 $file).Hash.ToLowerInvariant()
-            if (!$asset -or $asset.digest -ne $digest -or $asset.size -ne (Get-Item $file).Length) { throw "Release asset verification failed for $file" }
-          }
-          gh release edit $tag --draft=false --latest
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          set -euo pipefail
+          release=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" | jq -ces --arg commit "$BUILT_COMMIT" 'add | map(select(.draft and .tag_name == "v0.3.8" and .target_commitish == $commit)) | if length == 1 then .[0] else error("Expected one tested draft release") end')
+          temp=$(mktemp -d)
+          for asset in 'IOWO-Offline-Registration-Update.exe' 'IOWO.Offline.Registration.Setup.0.3.8.exe'; do
+            metadata=$(jq -ce --arg name "$asset" '.assets[] | select((.name | gsub(" "; ".")) == $name and .state == "uploaded")' <<< "$release")
+            id=$(jq -er '.id' <<< "$metadata")
+            digest=$(jq -er '.digest | select(test("^sha256:[a-f0-9]{64}$")) | sub("^sha256:";"")' <<< "$metadata")
+            size=$(jq -er '.size' <<< "$metadata")
+            gh api -H 'Accept: application/octet-stream' "repos/$GITHUB_REPOSITORY/releases/assets/$id" > "$temp/$asset"
+            test "$(stat -c %s "$temp/$asset")" -eq "$size"
+            printf '%s  %s\n' "$digest" "$temp/$asset" | sha256sum -c -
+          done
+          id=$(jq -er '.id' <<< "$release")
+          gh api --method PATCH "repos/$GITHUB_REPOSITORY/releases/$id" -F draft=false -f make_latest=true --jq .html_url
