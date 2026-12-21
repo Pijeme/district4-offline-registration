@@ -1464,7 +1464,8 @@ def desktop_smoke_test(host,report):
             return dict(ok=True,printer=payload['printer'])
         host.core.app.config['NATIVE_PRINT_HANDLER']=fake_print
         update_bytes=b'MZ'+b'synthetic-update-installer-'*200
-        update_version='0.3.8'
+        major,minor,patch=map(int,APP_VERSION.split('.'))
+        update_version=f'{major}.{minor}.{patch+1}'
         class UpdateResponse:
             status_code=200
             headers={}
