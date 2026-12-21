@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import errno
 import hashlib
 import ipaddress
 import io
@@ -35,7 +36,35 @@ from PIL import Image, ImageTk
 
 ROOT = Path(getattr(sys, '_MEIPASS', Path(__file__).resolve().parent))
 TITLE = 'IOWO District 4 · Offline Registration'
-APP_VERSION='0.3.7'
+APP_VERSION='0.3.12'
+
+
+def acquire_application_lock(path):
+    """Lock before accessing the byte: Windows denies reads of a locked region."""
+    import msvcrt
+    handle=open(path,'a+b')
+    try:
+        # Windows permits locking beyond EOF, including a new, empty lock file.
+        # Never read, truncate or replace this file before obtaining the lock.
+        handle.seek(0)
+        msvcrt.locking(handle.fileno(),msvcrt.LK_NBLCK,1)
+    except OSError as exc:
+        handle.close()
+        if exc.errno in (errno.EACCES,errno.EAGAIN,errno.EDEADLK):
+            raise RuntimeError('The registration software is already running. Open its existing window, or close it before opening this version.') from exc
+        raise
+    except BaseException:
+        handle.close()
+        raise
+    return handle
+
+
+def startup_error_message(exc, log_path):
+    if isinstance(exc,PermissionError):
+        message='Windows denied access to '+str(exc.filename or 'a required application file')+'. Check that your Windows account can access this file and the registration data folder.'
+    else:
+        message=str(exc)
+    return message+'\n\nDetails: '+str(log_path)+'\nYour registration data is retained.'
 
 
 def local_health(url,ca_file):
@@ -55,10 +84,10 @@ def windows_info(action='Inspect', **options):
         command.extend(['-'+key,str(value)])
     try:
         result=subprocess.run(command,capture_output=True,text=True,encoding='utf-8',errors='replace',
-                              timeout=8 if action in ('Printers','Clients') else 45,creationflags=subprocess.CREATE_NO_WINDOW)
+                              timeout=120 if action=='RepairFirewall' else 8 if action in ('Printers','Clients') else 45,creationflags=subprocess.CREATE_NO_WINDOW)
     except (subprocess.TimeoutExpired,OSError):
         if action=='Clients':return dict(ok=False,error='Windows could not refresh connected devices. The check will retry.',devices=[])
-        return dict(ok=False,error='Windows printer check is unavailable; connect the printer later.' if action=='Printers' else 'Windows hotspot check did not finish. Retry or open hotspot settings.',addresses=[])
+        return dict(ok=False,error='Windows printer check is unavailable; connect the printer later.' if action=='Printers' else 'Windows firewall repair did not finish. Approve the Windows prompt, then choose Verify firewall or retry.' if action=='RepairFirewall' else 'Windows hotspot check did not finish. Retry or open hotspot settings.',addresses=[])
     if result.returncode:
         return dict(ok=False,error='Windows preparation helper failed. Open Mobile hotspot settings and retry.',addresses=[])
     try:
@@ -471,17 +500,7 @@ class PreparationWindow:
             import app as core
             self.core=core
             if self.lock_handle is None:
-                self.lock_handle=open(core.data_path('application.lock'),'a+b')
-                self.lock_handle.seek(0)
-                if not self.lock_handle.read(1):
-                    self.lock_handle.write(b'0');self.lock_handle.flush()
-                self.lock_handle.seek(0)
-                import msvcrt
-                try:
-                    msvcrt.locking(self.lock_handle.fileno(),msvcrt.LK_NBLCK,1)
-                except OSError:
-                    self.lock_handle.close();self.lock_handle=None
-                    raise RuntimeError('This software is already running. Open its existing preparation window; a second server was not started.')
+                self.lock_handle=acquire_application_lock(core.data_path('application.lock'))
             self.emit(8,'Checking your local data…')
             if not self.servers:
                 apply_pending_restore(core)
@@ -876,17 +895,7 @@ class DesktopHost:
 
     def start(self):
         if not self.testing:
-            import msvcrt
-            self.lock_handle=open(self.core.data_path('application.lock'),'a+b')
-            self.lock_handle.seek(0)
-            if not self.lock_handle.read(1):
-                self.lock_handle.write(b'0');self.lock_handle.flush()
-            self.lock_handle.seek(0)
-            try:
-                msvcrt.locking(self.lock_handle.fileno(),msvcrt.LK_NBLCK,1)
-            except OSError:
-                self.lock_handle.close();self.lock_handle=None
-                raise RuntimeError('The registration software is already running. Close its existing window before opening this version.')
+            self.lock_handle=acquire_application_lock(self.core.data_path('application.lock'))
         # Reserve a loopback port before serving. It never receives a firewall rule.
         with socket.socket() as reservation:
             reservation.bind(('127.0.0.1',0))
@@ -973,7 +982,7 @@ class DesktopHost:
                 operation()
             except Exception as exc:
                 logging.exception('Desktop preparation action failed')
-                with self.guard:self.state['error']=str(exc)
+                with self.guard:self.state['error']=app_updates.network_error_message(exc) if isinstance(exc,app_updates.requests.RequestException) else str(exc)
             finally:
                 with self.guard:self.busy=False
         threading.Thread(target=work,name='iowo-desktop-preparation',daemon=True).start()
@@ -1039,17 +1048,25 @@ class DesktopHost:
             candidates=[item for item in interfaces if item['kind']==kind]
             selected=address or (settings.get('phone_network_address','') if not explicit_mode and settings.get('phone_network_priority')=='wifi-first-v1' else '')
             chosen=next((item for item in candidates if item['IPAddress']==selected),None) if selected else next(iter(candidates),None)
+            if not chosen and not explicit_mode and address is None:
+                # DHCP can change the saved address while the app is closed.
+                # Reuse the same adapter, without switching Windows networks.
+                guid=settings.get('phone_network_adapter','')
+                matching=[item for item in candidates if item.get('InterfaceGuid')==guid] if guid else candidates
+                if len(matching)==1:chosen=matching[0]
             if not chosen:raise ValueError('Connect Windows to the intended network, check adapters, then select its current laptop address.')
             # Check the existing address-scoped firewall rule without starting a hotspot.
             info=windows_info('Inspect',SecurePort=port,ProgramPath=str(Path(sys.executable).resolve()),HotspotAddress=chosen['IPAddress'])
             wifi=current_wifi_details(chosen.get('InterfaceGuid','')) if kind=='wifi' else {}
             network=dict(ok=True,addresses=[chosen],ssid=wifi.get('ssid') or '',adapter_name=chosen['InterfaceAlias'],
-                         firewall_ready=bool(info.get('firewall_ready')),**{key:value for key,value in wifi.items() if key!='ssid'})
+                         firewall_ready=bool(info.get('firewall_ready')),firewall_message=info.get('firewall_message',''),
+                         **{key:value for key,value in wifi.items() if key!='ssid'})
         addresses=[item['IPAddress'] for item in network.get('addresses',[]) if self.local_phone_address(item.get('IPAddress',''))]
         with core._settings_lock:
             settings=core.load_settings();settings['phone_network_mode']=mode
             settings['phone_network_priority']='wifi-first-v1'
             settings['phone_network_address']=addresses[0] if addresses and mode!='laptop-hotspot' else ''
+            settings['phone_network_adapter']=network.get('addresses',[{}])[0].get('InterfaceGuid','') if addresses and mode!='laptop-hotspot' else ''
             core.save_settings(settings)
         network['mode']=mode
         network['revision']=uuid.uuid4().hex
@@ -1057,7 +1074,8 @@ class DesktopHost:
         self.network=network
         self.state.update(hotspot_ready=bool(network.get('ok') and addresses),phone_ready=False,
                           firewall_ready=bool(network.get('firewall_ready')),phone_url='',setup_url='',
-                          local_address=addresses[0] if addresses else '',port=port)
+                          local_address=addresses[0] if addresses else '',port=port,
+                          firewall_message=network.get('firewall_message',''))
         # Stop old IP/certificate listeners before rebinding, including on Retry.
         for server in self.servers.values():server.stop()
         self.servers={}
@@ -1068,6 +1086,9 @@ class DesktopHost:
         self.emit(55,'Local network is ready','Hotspot',True,mode+' at '+addresses[0])
         self.mark_step('hotspot','done')
         if self.state['firewall_ready']:self.mark_step('firewall','done')
+        self.emit(65,'Checking phone access','Phone firewall',self.state['firewall_ready'],
+                  self.state['firewall_message'] or ('Windows allows this app and address.' if self.state['firewall_ready'] else
+                  'Windows has not verified access for this app and address. Choose Repair phone connections and approve the Windows prompt.'))
         self.certificates=ensure_certificates(core.data_path(),addresses)
         core.app.config['TRUSTED_HOSTS']=['localhost','127.0.0.1',*addresses]
         self.emit(65,'Checking secure phone connections…')
@@ -1268,14 +1289,22 @@ class DesktopHost:
                 if not self.launch_task(self.inspect_networks):raise ValueError('Wait for the current check to finish.')
             elif action=='firewall':
                 if not self.state.get('hotspot_ready'):raise ValueError('Prepare the phone connection first.')
-                arguments=subprocess.list2cmdline(['-NoProfile','-ExecutionPolicy','Bypass','-File',str(ROOT/'windows_setup.ps1'),'-Action','Firewall',
-                    '-HotspotAddress',self.state['local_address'],'-SecurePort',str(self.state['port']),'-ProgramPath',str(Path(sys.executable).resolve())])
-                code=ctypes.windll.shell32.ShellExecuteW(None,'runas','powershell.exe',arguments,None,0)
-                if code<=32:raise ValueError('Windows did not approve firewall setup. You can retry.')
+                def repair():
+                    self.emit(100,'Approve the Windows prompt to repair phone connections…')
+                    info=windows_info('RepairFirewall',SecurePort=self.state['port'],
+                        ProgramPath=str(Path(sys.executable).resolve()),HotspotAddress=self.state['local_address'])
+                    self.state['firewall_ready']=bool(info.get('ok') and info.get('firewall_ready'))
+                    self.state['firewall_message']=info.get('firewall_message','')
+                    if not self.state['firewall_ready']:raise ValueError(info.get('error') or 'Windows did not verify phone access. Approve the Windows prompt, then retry.')
+                    self.mark_step('firewall','done')
+                    self.emit(100,'Phone connections repaired and verified.','Phone firewall',True,
+                              'Windows allows the current application and laptop address. No internet is needed for phone registration.')
+                if not self.launch_task(repair):raise ValueError('Wait for the current preparation step to finish.')
             elif action=='verify-firewall':
                 def verify():
                     info=windows_info('Inspect',SecurePort=int(self.core.load_settings().get('port',5443)),ProgramPath=str(Path(sys.executable).resolve()),HotspotAddress=self.state.get('local_address',''))
                     self.state['firewall_ready']=bool(info.get('firewall_ready'))
+                    self.state['firewall_message']=info.get('firewall_message','')
                     if not self.state['firewall_ready']:raise ValueError('The firewall rule is not ready. Configure it, approve the Windows prompt, then verify again.')
                     self.mark_step('firewall','done')
                 if not self.launch_task(verify):raise ValueError('Wait for the current check to finish.')
@@ -1382,6 +1411,7 @@ def run_desktop(args):
     import webview
     host=DesktopHost(core,testing=args.desktop_smoke_test)
     host.capture=args.capture
+    host.release_scan_only=args.release_scan_smoke_test
     try:
         url=host.start()
         # Never open a release/share/target=_blank link in an external browser.
@@ -1398,6 +1428,93 @@ def run_desktop(args):
         webview.start(started,gui='edgechromium',private_mode=True,debug=False)
     finally:
         host.stop()
+
+
+def release_scan_smoke_test(host,action,wait_for):
+    """Decode the actual rendered ID through a synthetic camera, never a device."""
+    window=host.window
+    document="document.getElementById('adminFrame').contentDocument"
+    window.evaluate_js('''(()=>{
+      const d=document.getElementById('adminFrame').contentDocument,w=d.defaultView;
+      const t=w.releaseScanTest={calls:0,cameraCalls:0,streams:[],mode:'denied',reject:false};
+      t.fetch=w.fetch;t.media=w.navigator.mediaDevices.getUserMedia;
+      w.fetch=function(url,options){
+        if(String(url).endsWith('/admin/release/scan')){
+          t.calls++;if(t.reject)return Promise.reject(new TypeError('Synthetic connection failure'));
+        }
+        return t.fetch.call(w,url,options);
+      };
+      t.canvas=d.createElement('canvas');t.canvas.width=1000;t.canvas.height=1516;
+      const image=new w.Image();
+      image.onload=()=>{
+        t.image=image;const context=t.canvas.getContext('2d');context.drawImage(image,0,0,1000,1516);
+        const pixels=context.getImageData(0,0,1000,1516);t.decoded=w.jsQR(pixels.data,1000,1516)?.data;t.ready=true;
+      };
+      image.onerror=()=>{t.error='Could not load the rendered test ID';};
+      image.src='/event-registration/image/11111111111111111111111111111111/id.png';
+      t.camera=()=>{
+        const context=t.canvas.getContext('2d');context.fillStyle='white';context.fillRect(0,0,1000,1516);
+        if(t.mode==='valid')context.drawImage(t.image,0,0,1000,1516);
+        const stream=t.canvas.captureStream(5);t.streams.push(stream);
+        setTimeout(()=>{if(t.mode==='valid')context.drawImage(t.image,0,0,1000,1516);else context.fillRect(0,0,1000,1516);},80);
+        return stream;
+      };
+      w.navigator.mediaDevices.getUserMedia=()=>{
+        t.cameraCalls++;
+        if(t.mode==='denied')return Promise.reject(new DOMException('Synthetic denied camera','NotAllowedError'));
+        if(t.mode==='pending')return new Promise(resolve=>{t.resolve=resolve;});
+        return Promise.resolve(t.camera());
+      };
+    })()''')
+    wait_for(document+'.defaultView.releaseScanTest.ready')
+    flags={}
+    try:
+        action(document+".getElementById('eventScanRelease').click()",document+".getElementById('eventReleaseScanner').open")
+        flags['release_scanner_starts_only_on_request']=window.evaluate_js(document+'.defaultView.releaseScanTest.cameraCalls===0')
+        action(document+".getElementById('eventReleaseScanStart').click()",document+".getElementById('eventReleaseScanStatus').textContent.includes('permission was denied')")
+        flags['release_scanner_denied_camera_does_not_release']=window.evaluate_js(document+'.defaultView.releaseScanTest.calls===0')
+        action(document+".defaultView.releaseScanTest.mode='blank';"+document+".getElementById('eventReleaseScanStart').click()",
+               '!'+document+".getElementById('eventReleaseScanStop').hidden")
+        action(document+".getElementById('eventReleaseScannerClose').click()",
+               document+".defaultView.releaseScanTest.streams.every(stream=>stream.getTracks().every(track=>track.readyState==='ended'))")
+        flags['release_scanner_closing_stops_camera']=True
+        action(document+".getElementById('eventScanRelease').click();"+document+".defaultView.releaseScanTest.mode='pending';"+document+".getElementById('eventReleaseScanStart').click()",
+               "typeof "+document+".defaultView.releaseScanTest.resolve==='function'")
+        window.evaluate_js(document+".getElementById('eventReleaseScannerClose').click();(()=>{const t="+document+".defaultView.releaseScanTest;t.resolve(t.camera());})()")
+        wait_for(document+".defaultView.releaseScanTest.streams.every(stream=>stream.getTracks().every(track=>track.readyState==='ended'))")
+        flags['release_scanner_late_permission_releases_camera']=window.evaluate_js(document+'.defaultView.releaseScanTest.calls===0')
+        with host.core.app.app_context():
+            host.core.get_db().execute("UPDATE event_attendees SET released=0,revision=revision+1 WHERE key=?",('1'*32,))
+            host.core.get_db().commit()
+        action(document+".getElementById('eventScanRelease').click();"+document+".defaultView.releaseScanTest.mode='valid';"+document+".defaultView.releaseScanTest.reject=true;"+document+".getElementById('eventReleaseScanStart').click()",
+               document+".getElementById('eventReleaseScanStatus').textContent.includes('Release was not confirmed')")
+        time.sleep(.4)
+        with host.core.app.app_context():
+            unchanged=host.core.get_db().execute('SELECT released FROM event_attendees WHERE key=?',('1'*32,)).fetchone()[0]==0
+        flags['release_scanner_network_failure_never_retries']=unchanged and window.evaluate_js(document+'.defaultView.releaseScanTest.calls===1')
+        action(document+".defaultView.releaseScanTest.reject=false;"+document+".getElementById('eventReleaseScanStart').click()",
+               document+".getElementById('eventReleaseScanStatus').textContent.includes('handover saved')")
+        flags['release_scanner_decodes_printed_id_and_approves']=window.evaluate_js(document+".getElementById('eventReleaseScanName').textContent==='PRINT TEST 1'&&!"+document+".getElementById('eventConfirmDialog').open")
+        with host.core.app.app_context():
+            revision=host.core.get_db().execute('SELECT revision FROM event_attendees WHERE key=?',('1'*32,)).fetchone()[0]
+        action(document+".getElementById('eventReleaseScanStart').click()",
+               document+".getElementById('eventReleaseScanStatus').textContent.includes('Already released')")
+        with host.core.app.app_context():
+            flags['release_scanner_duplicate_is_idempotent']=host.core.get_db().execute('SELECT revision FROM event_attendees WHERE key=?',('1'*32,)).fetchone()[0]==revision
+        flags['release_scanner_one_post_per_scan']=window.evaluate_js(document+'.defaultView.releaseScanTest.calls===3')
+        action(document+".getElementById('eventReleaseScannerClose').click()",
+               document+".querySelector('[data-key=\"11111111111111111111111111111111\"]').dataset.released==='1'")
+        return flags
+    except Exception as exc:
+        state=window.evaluate_js('''(()=>{const d=document.getElementById('adminFrame').contentDocument,t=d.defaultView.releaseScanTest,v=d.getElementById('eventReleaseVideo');
+          return {status:d.getElementById('eventReleaseScanStatus').textContent,calls:t.calls,cameraCalls:t.cameraCalls,
+            mode:t.mode,decoded:t.decoded,video:[v.readyState,v.videoWidth,v.videoHeight],
+            startDisabled:d.getElementById('eventReleaseScanStart').disabled,tracks:t.streams.map(s=>s.getTracks().map(t=>t.readyState))};})()''')
+        raise RuntimeError(str(exc)+' | Scanner state: '+json.dumps(state)) from exc
+    finally:
+        window.evaluate_js('''(()=>{const d=document.getElementById('adminFrame').contentDocument,w=d.defaultView,t=w.releaseScanTest;
+          d.getElementById('eventReleaseScanner').close();w.fetch=t.fetch;w.navigator.mediaDevices.getUserMedia=t.media;
+          t.streams.forEach(stream=>stream.getTracks().forEach(track=>track.stop()));delete w.releaseScanTest;})()''')
 
 
 def desktop_smoke_test(host,report):
@@ -1421,6 +1538,9 @@ def desktop_smoke_test(host,report):
         result['external_browser_calls']+=1
         raise AssertionError('External browser launch is forbidden')
     def wait_for(script, timeout=25):
+        if 'contentDocument' in script:
+            # Deferred page scripts must be ready before exercising their controls.
+            script="document.getElementById('adminFrame').contentDocument?.readyState==='complete'&&("+script+")"
         deadline=time.monotonic()+timeout
         while time.monotonic()<deadline:
             if window.evaluate_js(script):return
@@ -1466,7 +1586,8 @@ def desktop_smoke_test(host,report):
             return dict(ok=True,printer=payload['printer'])
         host.core.app.config['NATIVE_PRINT_HANDLER']=fake_print
         update_bytes=b'MZ'+b'synthetic-update-installer-'*200
-        update_version='0.3.8'
+        current_version=app_updates.version_tuple(APP_VERSION)
+        update_version='.'.join(map(str,(*current_version[:2],current_version[2]+1)))
         class UpdateResponse:
             status_code=200
             headers={}
@@ -1551,12 +1672,54 @@ def desktop_smoke_test(host,report):
             window.evaluate_js("document.getElementById('connectedDevicesDialog').close()")
         action("document.querySelector('[data-page=admin]').click()","!!document.getElementById('adminFrame').contentDocument?.querySelector('#eventSettingsButton')")
         result['admin_embedded']=True
+        if host.release_scan_only:
+            result.update(release_scan_smoke_test(host,action,wait_for))
+            result['ok']=all(value for key,value in result.items() if key not in ('ok','external_browser_calls')) and result['external_browser_calls']==0
+            return
         action("document.getElementById('adminFrame').contentDocument.getElementById('eventPrintSelectAll').click()",
                "document.getElementById('adminFrame').contentDocument.querySelectorAll('.event-print-select:checked').length===1")
         result['bulk_print_excludes_printed']=window.evaluate_js("(()=>{const d=document.getElementById('adminFrame').contentDocument;const printed=d.querySelector('[data-printed=\"1\"] .event-print-select');return printed.disabled&&!printed.checked&&d.getElementById('eventPrintSelectAll').checked&&d.getElementById('eventPrintSelectionCount').textContent==='1 ID selected';})()")
         action("document.getElementById('adminFrame').contentDocument.getElementById('eventReleaseSelectAll').click()",
                "document.getElementById('adminFrame').contentDocument.querySelectorAll('.event-release-select:checked').length===1")
         result['bulk_release_requires_paid_physical_print']=window.evaluate_js("(()=>{const d=document.getElementById('adminFrame').contentDocument;return d.querySelector('[data-key=\"22222222222222222222222222222222\"] .event-release-select').disabled&&d.getElementById('eventReleaseSelectionCount').textContent==='1 ID selected for release';})()")
+        result.update(window.evaluate_js('''(()=>{
+          const frame=document.getElementById('adminFrame'),d=frame.contentDocument,w=d.defaultView;
+          const sort=d.getElementById('eventSort'),area=d.getElementById('eventFilterArea'),church=d.getElementById('eventFilterChurch');
+          const label=d.getElementById('eventChurchFilterLabel'),search=d.getElementById('eventSearch');
+          const second=d.querySelector('[data-key="22222222222222222222222222222222"]');
+          const original={church:second.dataset.church,area:second.dataset.area,options:[...area.children],width:frame.style.width};
+          const flags={church_filter_initially_hidden:label.hidden&&church.disabled};
+          const change=(node,value)=>{node.value=value;node.dispatchEvent(new w.Event('change'));};
+          const visible=()=>[...d.querySelectorAll('[data-attendee-row]')].filter(row=>!row.hidden);
+          try{
+            second.dataset.church='Church <Beta> & Co';second.dataset.area='2';
+            area.append(new w.Option('Area 2','2'));change(sort,'church');
+            flags.church_filter_beside_area=!label.hidden&&!church.disabled&&label.previousElementSibling.querySelector('select')===area;
+            flags.church_filter_options_use_text=[...church.options].some(option=>option.textContent==='Church <Beta> & Co')&&!church.querySelector('beta');
+            frame.style.width='420px';
+            const churchBox=label.getBoundingClientRect(),areaBox=area.closest('label').getBoundingClientRect(),grid=label.closest('.event-filters');
+            flags.church_filter_mobile_beside_area=Math.abs(churchBox.top-areaBox.top)<2&&churchBox.left>areaBox.left&&grid.scrollWidth<=grid.clientWidth;
+            frame.style.width=original.width;
+            change(church,'Church <Beta> & Co');
+            flags.church_filter_limits_list=visible().length===1&&visible()[0]===second;
+            flags.church_filter_excludes_hidden_release_selection=d.getElementById('eventReleaseSelected').disabled&&d.getElementById('eventReleaseSelectionCount').textContent==='0 IDs selected for release';
+            change(church,original.church);
+            flags.church_filter_excludes_hidden_print_selection=d.getElementById('eventPrintSelected').disabled&&d.getElementById('eventPrintSelectionCount').textContent==='0 IDs selected';
+            change(church,'Church <Beta> & Co');second.dataset.church='Renamed church';
+            search.dispatchEvent(new w.Event('input'));
+            flags.church_filter_live_edit_keeps_scope=church.value==='Church <Beta> & Co'&&visible().length===0&&d.getElementById('eventResultCount').textContent==='0';
+            second.dataset.church='Church <Beta> & Co';change(area,'2');
+            flags.church_filter_options_follow_area=church.value===''&&church.options.length===2&&church.options[1].value==='Church <Beta> & Co';
+            change(church,'Church <Beta> & Co');search.value='PRINT TEST 1';search.dispatchEvent(new w.Event('input'));
+            flags.church_filter_combines_with_search=visible().length===0;
+            search.value='';search.dispatchEvent(new w.Event('input'));change(sort,'name');
+            flags.church_filter_sort_change_clears_scope=label.hidden&&church.disabled&&church.value===''&&visible().length===1;
+          }finally{
+            second.dataset.church=original.church;second.dataset.area=original.area;
+            frame.style.width=original.width;area.replaceChildren(...original.options);search.value='';change(area,'');change(sort,'created');
+          }
+          return flags;
+        })()'''))
         action("document.getElementById('adminFrame').contentDocument.getElementById('eventReleaseSelected').click()",
                "document.getElementById('adminFrame').contentDocument.getElementById('eventConfirmDialog').open")
         result['bulk_release_names_confirmed']=window.evaluate_js("(()=>{const d=document.getElementById('adminFrame').contentDocument,t=d.getElementById('eventConfirmMessage').textContent;return t.includes('PRINT TEST 1')&&!t.includes('PRINT TEST 2');})()")
@@ -1671,6 +1834,7 @@ def desktop_smoke_test(host,report):
                "document.getElementById('adminFrame').contentDocument.getElementById('eventReleaseBatchStatus').textContent==='1 of 1 IDs released.'")
         wait_for("document.getElementById('adminFrame').contentDocument.getElementById('eventCompletedCount').textContent==='2'")
         result['bulk_release_manual_retry_completes']=window.evaluate_js("(()=>{const d=document.getElementById('adminFrame').contentDocument;return [...d.querySelectorAll('.event-release-select')].every(input=>input.disabled&&!input.checked)&&d.getElementById('eventReleaseSelected').disabled;})()")
+        result.update(release_scan_smoke_test(host,action,wait_for))
         with host.core.app.app_context():
             host.core.get_db().execute("INSERT INTO sheet_accounts_cache SELECT COALESCE(MAX(sheet_row),0)+1,'Synthetic pastor','2','CONTRIBUTION TEST CHURCH','','Pastor' FROM sheet_accounts_cache")
             host.core.get_db().commit()
@@ -1807,9 +1971,11 @@ def main():
     parser.add_argument('--capture')
     parser.add_argument('--self-test',action='store_true')
     parser.add_argument('--desktop-smoke-test',action='store_true',help='Test the actual embedded window with temporary data only.')
+    parser.add_argument('--release-scan-smoke-test',action='store_true',help='Test release scanning with temporary records and a synthetic camera only.')
     parser.add_argument('--report',default='self-test.json')
     parser.add_argument('--version-report',help=argparse.SUPPRESS)
     args=parser.parse_args()
+    args.desktop_smoke_test=args.desktop_smoke_test or args.release_scan_smoke_test
     if args.version_report:
         Path(args.version_report).write_text(json.dumps(dict(version=APP_VERSION)),encoding='utf-8')
         return
@@ -1848,7 +2014,7 @@ def main():
             if args.desktop_smoke_test:
                 Path(args.report).write_text(json.dumps(dict(ok=False,error=str(exc))),encoding='utf-8')
                 raise SystemExit(1)
-            ctypes.windll.user32.MessageBoxW(None,str(exc)+'\n\nIf WebView2 is missing, use Install.cmd to check the required runtime. Your registration data is retained.',TITLE,0x10)
+            ctypes.windll.user32.MessageBoxW(None,startup_error_message(exc,data_dir/'application.log'),TITLE,0x10)
         finally:
             if smoke_directory:
                 logging.shutdown()

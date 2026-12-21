@@ -3,7 +3,7 @@
 {% from '_website_transfers.html' import download, upload %}
 {% block title %}Event Registration · District 4{% endblock %}
 {% block content %}
-<link rel="stylesheet" href="{{ url_for('static',filename='event_registration.css',v='15') }}">
+<link rel="stylesheet" href="{{ url_for('static',filename='event_registration.css',v='17') }}">
 <div class="event-shell" data-csrf="{{ csrf }}" data-view="{{ view }}" data-mode="all"
      data-admin="{{ '1' if tab=='admin' and admin else '0' }}" data-event-id="{{ event.id if event else '' }}" data-print-prepare-url="{{ url_for('event_print_prepare') if admin else '' }}"
      data-live-url="{{ url_for('event_progress',event=event.id,admin=1 if tab=='admin' and admin else 0,list=1 if tab in ('attendees','admin') else 0) if event and view in ('main','release') and (tab!='admin' or admin) else '' }}">
@@ -102,7 +102,7 @@
     <section class="event-panel event-toolbar">
       <div class="event-admin-live"><span class="event-live-count"><i aria-hidden="true"></i><strong id="eventLiveCount">{{ registered_count }}</strong> registered</span><button class="event-btn secondary" id="eventRefresh" type="button">Refresh</button><span id="eventLiveStatus" role="status">Checking for updates…</span>{% if desktop %}<div class="event-website-actions"><button class="event-btn secondary" type="button" data-transfer="download" aria-haspopup="dialog" aria-controls="websiteTransferDialog">{{ icon('download') }}Download changes from website</button><button class="event-btn" type="button" data-transfer="upload" aria-haspopup="dialog" aria-controls="websiteTransferDialog">{{ icon('sync') }}Upload local changes to website</button></div>{% endif %}</div>
       <label class="event-view-select">Show actions<select id="eventAdminView"><option value="all">All actions</option><option value="payment">Payment only</option><option value="print">Print only</option><option value="release">Release only</option></select></label>
-      <div class="event-filters"><label>Search attendees<input type="search" id="eventSearch" placeholder="Name, area, church or address"></label><label>Sort by<select id="eventSort"><option value="created">Creation date and time</option><option value="number">Local attendee number</option><option value="area">Area number</option><option value="church">Church name</option><option value="name">Attendee name</option></select></label><label>Area<select id="eventFilterArea"><option value="">All areas</option>{% for area in attendees|map(attribute='area')|unique|sort %}<option value="{{ area }}">Area {{ area }}</option>{% endfor %}</select></label></div>
+      <div class="event-filters"><label>Search attendees<input type="search" id="eventSearch" placeholder="Name, area, church or address"></label><label>Sort by<select id="eventSort"><option value="created">Creation date and time</option><option value="number">Local attendee number</option><option value="area">Area number</option><option value="church">Church name</option><option value="name">Attendee name</option></select></label><label>Area<select id="eventFilterArea"><option value="">All areas</option>{% for area in attendees|map(attribute='area')|unique|sort %}<option value="{{ area }}">Area {{ area }}</option>{% endfor %}</select></label><label id="eventChurchFilterLabel" hidden>Church<select id="eventFilterChurch" disabled><option value="">All churches</option></select></label></div>
     </section>
     {% if desktop %}
     <dialog id="websiteTransferDialog" class="event-dialog" data-csrf="{{ csrf }}" aria-labelledby="websiteTransferTitle">
@@ -156,6 +156,7 @@
       <span id="eventPrintSelectionCount" role="status" data-feature="print">0 IDs selected</span><span data-feature="print">ID: 93 × 141 mm · Paper: 100 × 148 mm</span>
     </div>
     <div class="event-bulk-release event-actions" data-feature="release">
+      <button class="event-btn secondary" id="eventScanRelease" type="button" {% if not event %}disabled title="Complete Website event setup on the laptop before scanning IDs."{% endif %}>Scan to release</button>
       <button class="event-btn" id="eventReleaseSelected" type="button" disabled>Release selected</button>
       <span id="eventReleaseSelectionCount" role="status">0 IDs selected for release</span>
       <span class="event-help">Select paid, physically printed IDs. Confirm release only after handing them over.</span>
@@ -251,8 +252,20 @@
   {% if not desktop and admin and (view=='print' or view=='main' and tab=='admin') %}
   <dialog id="eventPrintResultsDialog" class="event-dialog event-print-results-dialog"><div class="event-heading"><h2>Which IDs printed successfully?</h2><button class="event-close" type="button" id="eventPrintResultsClose" aria-label="Close print confirmation">&times;</button></div><p class="event-help">Check the IDs that physically printed successfully. Reprint remaining IDs saves those checked as printed, then prints only the unchecked IDs again.</p><div id="eventPrintResultsList"></div><p id="eventPrintResultsStatus" class="event-help" role="status" aria-live="polite"></p><div class="event-actions"><button class="event-btn" id="eventPrintResultsSave" type="button" disabled>Mark selected as printed</button><button class="event-btn secondary" id="eventPrintResultsRetry" type="button" disabled>Reprint remaining IDs</button><button class="event-btn secondary" id="eventPrintResultsDone" type="button">Nothing printed / Close</button></div></dialog>
   {% endif %}
+  {% if admin and view=='main' and tab=='admin' and event %}
+  <dialog id="eventReleaseScanner" class="event-dialog event-release-scanner" aria-labelledby="eventReleaseScannerTitle" data-url="{{ url_for('event_release_scan') }}" data-event-key="{{ event.key }}">
+    <div class="event-heading"><h2 id="eventReleaseScannerTitle">Scan to release ID</h2><button class="event-close" id="eventReleaseScannerClose" type="button" aria-label="Close release scanner">&times;</button></div>
+    <p>Scan the ID QR as you hand the physical card to its owner. <strong>A successful scan approves release immediately.</strong> Payment and physical printing must already be confirmed.</p>
+    <video id="eventReleaseVideo" autoplay muted playsinline hidden aria-label="ID QR camera preview"></video>
+    <p id="eventReleaseScanStatus" role="status" aria-live="polite">Ready. Start the camera when handing over an ID.</p>
+    <section id="eventReleaseScanResult" class="event-scan-result" hidden aria-label="Release result"><strong id="eventReleaseScanName"></strong><p id="eventReleaseScanDetails"></p></section>
+    <div class="event-actions"><button class="event-btn" id="eventReleaseScanStart" type="button">Start scan to approve release</button><button class="event-btn secondary" id="eventReleaseScanStop" type="button" hidden>Stop camera</button></div>
+    <details><summary>Camera help</summary><p>Allow camera access and use the laptop's secure HTTPS registration address. If the camera is blocked, use Connect phones → Connection help on the laptop to trust its certificate. Stay connected to the same Wi-Fi even if it says “No internet”.</p></details>
+  </dialog>
+  {% endif %}
   <dialog id="eventConfirmDialog" class="event-dialog event-confirm-dialog"><h2>Change status?</h2><p id="eventConfirmMessage"></p><label id="eventConfirmPasswordLabel" hidden>Event admin password<input id="eventConfirmPassword" type="password" autocomplete="off" maxlength="256"></label><div class="event-actions"><button class="event-btn" id="eventConfirmYes">Yes, change status</button><button class="event-btn secondary" id="eventConfirmCancel">Cancel</button></div></dialog>
 </div>
-<script src="{{ url_for('static',filename='event_registration.js',v='23') }}" defer></script>
+{% if admin and view=='main' and tab=='admin' and event %}<script src="{{ url_for('static',filename='vendor/jsqr-1.4.0.js') }}" defer></script>{% endif %}
+<script src="{{ url_for('static',filename='event_registration.js',v='26') }}" defer></script>
 {% if desktop and admin and view=='main' and tab=='admin' %}<script src="{{ url_for('static',filename='offline.js') }}" defer></script>{% endif %}
 {% endblock %}

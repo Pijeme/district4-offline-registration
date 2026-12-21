@@ -25,7 +25,7 @@ Then use `Install.cmd`, or run `Run from source.cmd` to develop without building
 Microsoft WebView2 Runtime must be installed on the laptop.
 
 To send the software to another Windows 10/11 x64 laptop, share just
-**`dist\IOWO Offline Registration Setup 0.3.7.exe`**. This setup wizard installs the
+**`dist\IOWO Offline Registration Setup 0.3.12.exe`**. This setup wizard installs the
 application, Desktop and Start Menu shortcuts, and Windows Apps uninstall support.
 It includes Microsoft's offline WebView2 installer and installs the runtime only
 if missing. Python and a separate runtime download are not needed. No attendee
@@ -34,7 +34,7 @@ The recipient creates their own software password and signs into the website's
 event-admin account for the first event download; that step needs internet access.
 
 - **Run immediately:** open `Start IOWO Offline Registration.cmd` or
-  `dist\IOWO Offline Registration 0.3.7.exe`.
+  `dist\IOWO Offline Registration 0.3.12.exe`.
 - **Install for your Windows user:** double-click `Install.cmd`. It copies the
   executable into your user Programs folder and creates Desktop/Start Menu
   shortcuts. Administrator installation rights and a separate Python installation
@@ -120,13 +120,28 @@ Wi-Fi, join the same trusted router on the laptop and phones. For Phone hotspot,
 enable the phone hotspot and join it from Windows and other phones first.
 Selecting a connection method or laptop adapter immediately prepares that local
 connection and refreshes its codes. Use **Retry connection** after a failure,
-then **Allow phone connections** and **Verify firewall**. Old QR codes are hidden
+then **Repair phone connections** and approve the Windows administrator prompt.
+Repair waits for Windows and verifies the current application, address and ports.
+An older firewall rule can stop working after an app update or an address change;
+the connection page and readiness badge now flag this explicitly. Old QR codes are hidden
 during a switch and never shown for a different selected method or address.
 The saved local connection is reused
 at later openings. A missing network does not block laptop registration. Switching
 methods never switches Windows Wi-Fi or contacts the website. The connected-device
 counter reports associations only in Laptop hotspot mode; other modes explicitly
 report that counts are unavailable.
+
+Phones connected directly to the laptop must use **Laptop hotspot**. **All Wi-Fi**
+means the laptop and phones share a router; that router does not need internet.
+On a phone, keep the selected Wi-Fi connection even if it reports "No internet".
+After the first event download, details, photos and confirmation are saved on the
+laptop without contacting the website. Website transfers and app update checks
+and downloads require internet and remain manual. Connection errors distinguish
+certificate verification, proxy, timeout and unavailable internet failures.
+
+On reopening, a changed DHCP address is recovered on the same saved adapter.
+Retry connection after changing the network while the software is open, then
+repair phone access if Windows still has the previous address or app version.
 
 The main screen has two steps:
 
@@ -242,6 +257,37 @@ printing keeps its existing manual dialog workflow. Downloads, sending a print j
 and sharing never confirm physical printing. Release still requires payment,
 physical-print confirmation and an explicit handover confirmation.
 
+## Mobile Scan to release
+
+In version 0.3.12, choosing **Sort by → Church name** also shows a **Church**
+dropdown beside **Area**. Choose an area to narrow its church choices, then a
+church to filter the attendee list. Search and the payment/print/release action
+views still apply; bulk print and release use only visible eligible attendees.
+Choose **All churches** to clear it. Choosing another sort hides and clears the
+church filter. Live roster updates retain a selected church, including when it
+has no matching attendees, so a pending action never silently expands its scope.
+
+Version 0.3.11 adds **Scan to release** in Admin, available to signed-in workers on
+phones connected to the laptop. Open **Admin → Show actions → Release only →
+Scan to release**, then choose **Start scan to approve release** and allow the
+rear camera. Scan the QR on the physical ID as you hand it to its owner. That
+deliberate scan is the handover approval: the laptop immediately saves Released
+and the attendee lists update. Choose **Scan next ID** for the next handover.
+
+Existing ID ticket QRs work; cards do not need reprinting. The reader is bundled
+locally with its Apache-2.0 license in `static/vendor`, so scanning does not need
+internet or open the website printed in the QR. The registration page must use
+the laptop's secure HTTPS address with camera permission; use **Connect phones →
+Connection help** on the laptop if the browser needs its certificate trusted.
+
+Payment and physical printing must already be confirmed. Unknown, deleted,
+unfinished and other-event tickets are rejected. A repeated scan reports Already
+released without changing the saved release again. Closing or hiding the scanner
+stops the camera. Connection failures never automatically retry a release; check
+the attendee list before a deliberate retry. Website upload remains a separate
+manual action by the laptop administrator. The existing list-based release and
+undo controls remain available.
+
 ## Manual website synchronization
 
 Download and upload controls in Admin and Sync & backups show live, local progress:
@@ -305,6 +351,11 @@ certificate files and backups. Keep this folder during updates. The database use
 WAL and transactional number/status updates. Only the laptop accesses SQLite;
 phones communicate through HTTPS.
 
+Version 0.3.10 fixes a Windows permission error when opening a second copy of the
+software. It now reports that the application is already running. Use its existing
+window, or close it before opening another version. Startup errors include the
+local log path and report actual file access failures separately.
+
 In Laptop controls choose **Download local backup** and save a copy on a USB drive.
 The ZIP contains a consistent SQLite snapshot, all referenced photos/templates,
 sync baselines and audit records. It excludes website tokens, session secrets
@@ -327,6 +378,7 @@ that never reached the laptop still needs resubmission from its phone.
 ```
 .venv\Scripts\python -m unittest discover -s tests -v
 .venv\Scripts\python launcher.py --self-test --report self-test-source.json
+.venv\Scripts\python launcher.py --release-scan-smoke-test --report release-scan-smoke-source.json
 .venv\Scripts\python launcher.py --preview
 .venv\Scripts\python -m PyInstaller IOWO-Offline.spec
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File Build-Installer.ps1

@@ -4,13 +4,13 @@
   let csrf=document.querySelector('meta[name="desktop-csrf"]').content,state={},page='',stepIndex=0,requestBusy=false,initialized=false,qrVersion='',websitePending=false;
   let networkMode='',networkSwitch=false;
   const networkLabels={'laptop-hotspot':'Laptop hotspot',lan:'LAN',wifi:'All Wi-Fi','phone-hotspot':'Phone hotspot'};
-  const networkTips={'laptop-hotspot':'Phones join this laptop’s Wi-Fi. Use the Wi-Fi QR below after preparing the hotspot.',lan:'Connect the laptop by cable and phones to the same router’s Wi-Fi. Select the laptop LAN adapter.',wifi:'Connect the laptop and phones to the same trusted router’s Wi-Fi, then select the laptop Wi-Fi adapter.','phone-hotspot':'Turn on a phone’s hotspot, then connect Windows and the other phones to it. Select the laptop Wi-Fi adapter. Test registration on the hotspot phone as well.'};
+  const networkTips={'laptop-hotspot':'Phones join this laptop’s Wi-Fi. Keep this Wi-Fi connection even if the phone says “No internet”; local registration still works. Use the Wi-Fi QR below after preparing the hotspot.',lan:'Connect the laptop by cable and phones to the same router’s Wi-Fi. Select the laptop LAN adapter. The router does not need internet.',wifi:'Connect the laptop and phones to the same trusted router’s Wi-Fi, then select the laptop Wi-Fi adapter. The router does not need internet. If phones join the laptop directly, choose Laptop hotspot instead.','phone-hotspot':'Turn on a phone’s hotspot, then connect Windows and the other phones to it. Select the laptop Wi-Fi adapter. Test registration on the hotspot phone as well.'};
   const steps=[
     {id:'storage',title:'Local data & server',required:true,description:'The software checks your database and starts the laptop workspace automatically. A phone connection and printer are not required.'},
     {id:'password',title:'Software password',required:true,description:'Protect this laptop workspace with exactly six letters. The same password unlocks Admin on connected phones.'},
     {id:'event',title:'Download website event',required:true,description:'Sign in once with the website event-admin password. Its active event, ID design, directory and registrations are downloaded automatically.'},
     {id:'hotspot',title:'Connect phones to Wi-Fi',description:'All Wi-Fi is recommended: connect the laptop and phones to the same router. LAN and hotspot options remain available. Local registration does not require internet.'},
-    {id:'firewall',title:'Allow phone connections',description:'Windows must allow local phones to reach the registration server. Configure the rule, approve the Windows prompt, then verify.'},
+    {id:'firewall',title:'Allow phone connections',description:'Windows must allow the current app and laptop address. Choose Repair phone connections and approve the Windows prompt. Repair verifies the result before completing this step.'},
     {id:'phone',title:'Prepare & test a phone',description:'Join the selected network, open registration, and allow camera access. Try registration and a photo on one phone. Connection help includes advanced certificate setup if needed.'},
     {id:'backup',title:'Prepare backups',description:'Choose a backup folder, preferably on a separate drive, and create a backup. Use Diagnostics to select a verified backup for restoration.'},
     {id:'printer',title:'Connect printer',description:'Optional until printing is needed. Connect the Epson L1300, install its driver, and test a 93 × 141 mm ID on 100 × 148 mm paper.'},
@@ -49,7 +49,7 @@
       if(page==='website'&&!$('websiteAddress').value)$('websiteAddress').value=state.website_url||'https://iowod4tool.coresite.pro';
     }
   }
-  function action(label,name){return button(label,()=>perform(async()=>{const result=await post('action/'+name);if(result.message)message(result.message);else if(name==='firewall')message('Approve the Windows prompt, then choose Verify firewall.');}));}
+  function action(label,name){return button(label,()=>perform(async()=>{const result=await post('action/'+name);if(result.message)message(result.message);else if(name==='firewall')message('Approve the Windows prompt. Phone access will be verified when repair finishes.');}));}
   function renderStep(){
     const step=steps[stepIndex];
     $('stepList').replaceChildren(...steps.map((item,index)=>{const status=completed(item),li=el('li','',status==='done'?'done':index===stepIndex?'current':'');const b=button(`${index+1}. ${item.title}`,()=>{stepIndex=index;renderStep();});b.disabled=status==='done';b.append(el('small',status==='done'?'Done':status==='skipped'?'Skipped - available to finish':item.required?'Required':'Available - can be done later'));li.append(b);return li;}));
@@ -61,7 +61,7 @@
       case 'password':detail.append(el('p',state.password_ready?'Your six-letter password is configured.':'Your existing password still works. Choose a six-letter password to finish this upgrade.'));actions.append(button('Set / change password',()=>showPage('password')));break;
       case 'event':if(state.website_cached){const box=el('div','', 'event-summary');box.append(el('strong',state.event.name),el('span',`${state.event.start_date} to ${state.event.end_date}`));detail.append(box);}else detail.append(el('p','Website sign-in and the first event download are required. Existing offline records are preserved.'));actions.append(button('Sign in & download website event',()=>showPage('website')));break;
       case 'hotspot':detail.append(el('p',state.hotspot_ready?'Local network ready: '+state.ssid:'Phone connection is not ready. You may skip for laptop-only use.'));actions.append(button('Choose phone connection',()=>showPage('phones')),action('Retry saved connection','hotspot'));break;
-      case 'firewall':detail.append(el('p',state.firewall_ready?'The local phone firewall rule is verified.':'Prepare the selected network first, then configure phone access.'));actions.append(action('Configure firewall','firewall'),action('Verify firewall','verify-firewall'));break;
+      case 'firewall':detail.append(el('p',state.firewall_ready?'The local phone firewall rule is verified.':state.firewall_message||'Prepare the selected network first, then repair phone access.'));actions.append(action('Repair phone connections','firewall'),action('Verify firewall','verify-firewall'));break;
       case 'phone':actions.append(button('Show connection QR codes',()=>showPage('phones')));detail.append(el('p','Continue after you have tested the connection and camera on a phone. Advanced certificate setup is available in connection help if needed.'));break;
       case 'backup':actions.append(action('Choose backup folder…','backup-folder'),action('Create a backup now','backup'));break;
       case 'printer':detail.append(el('p',state.printer_ready?'Epson L1300 detected. Test its paper settings before live printing.':'Printer can be connected later. Registration is available without it.'));actions.append(action('Check printer','printer'),button('Open Admin for a manual print test',()=>showPage('admin')));break;
@@ -88,7 +88,9 @@
     select.disabled=switching;$('connectNetwork').disabled=switching;
     $('phonesPage').querySelectorAll('[data-action]').forEach(node=>node.disabled=switching);
     const matching=activeMode===networkMode&&(laptop||select.value===state.local_address),showCodes=state.phone_ready&&matching&&!switching;
-    $('networkStatus').textContent=switching?'Preparing '+networkLabels[networkMode]+' connection…':showCodes?`${networkLabels[activeMode]} · ${state.local_address} · ${state.firewall_ready?'Firewall verified':'Allow phone connections, then verify firewall'}`:state.error||'No registration codes for '+networkLabels[networkMode]+'. Check the laptop connection and retry.';
+    $('networkStatus').textContent=switching?'Preparing '+networkLabels[networkMode]+' connection…':showCodes?`${networkLabels[activeMode]} · ${state.local_address} · ${state.firewall_ready?'Firewall verified':'Repair phone connections before using these codes'}`:state.error||'No registration codes for '+networkLabels[networkMode]+'. Check the laptop connection and retry.';
+    $('phoneAccessWarning').hidden=!state.phone_ready||state.firewall_ready||switching||!matching;
+    $('phoneAccessWarning').textContent=state.firewall_message||'Phone access is not verified. Choose Repair phone connections and approve the Windows prompt. A rule for an older app or laptop address will not allow this connection.';
     $('phoneUnavailable').hidden=showCodes||switching;$('phoneCodes').hidden=!showCodes;
     const activeLaptop=activeMode==='laptop-hotspot',hasWifi=showCodes&&state.wifi_qr_available;
     $('wifiCode').hidden=!hasWifi;$('joinNetworkHelp').hidden=hasWifi;
@@ -140,7 +142,7 @@
       if(first){$('loginPassword').pattern='[A-Za-z]{6}';$('loginPassword').maxLength=6;}else{$('loginPassword').removeAttribute('pattern');$('loginPassword').removeAttribute('maxlength');}
       return;
     }
-    $('connectionStatus').textContent=state.busy?'Checking local preparation…':state.phone_ready?'Laptop ready · phone server ready':'Laptop ready · phone setup available';
+    $('connectionStatus').textContent=state.busy?'Checking local preparation…':state.phone_ready&&state.firewall_ready?'Laptop ready · phone access verified':state.phone_ready?'Laptop ready · phone firewall needs attention':'Laptop ready · phone setup available';
     renderConnectedDevices();renderAppUpdate();
     if(!initialized){initialized=true;const incomplete=firstIncomplete();stepIndex=incomplete<0?0:incomplete;showPage(!state.website_cached&&state.password_ready&&completed(steps[0])==='done'?'website':state.wizard_finished&&state.website_cached?'admin':incomplete<0?'admin':'setup');}
     if(page==='setup'&&completed(steps[stepIndex])==='done')goNext(stepIndex+1);

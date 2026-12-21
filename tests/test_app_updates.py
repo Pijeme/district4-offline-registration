@@ -3,6 +3,7 @@ import hashlib
 import json
 import tempfile
 import unittest
+import requests
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -107,6 +108,21 @@ class AppUpdateTests(unittest.TestCase):
             count=self.request.call_count
             self.updater.check();self.assertEqual(self.wait()['status'],expected)
             self.assertEqual(self.request.call_count,count+1)
+
+    def test_connection_failures_explain_tls_proxy_timeout_and_offline_without_retry(self):
+        for error,expected in [(requests.exceptions.SSLError('private diagnostic'),'certificate'),
+                (requests.exceptions.ProxyError('private diagnostic'),'proxy'),
+                (requests.Timeout('private diagnostic'),'timed out'),
+                (requests.ConnectionError('private diagnostic'),'internet access')]:
+            self.request.side_effect=error
+            count=self.request.call_count
+            self.updater.check();state=self.wait()
+            self.assertEqual(state['status'],'error')
+            self.assertIn(expected,state['message'])
+            self.assertIn('registration still works offline',state['message'])
+            self.assertNotIn('private diagnostic',state['message'])
+            self.assertEqual(self.request.call_count,count+1)
+            self.assertIsNot(self.request.call_args.kwargs.get('verify'),False)
 
     def test_tampering_after_download_is_rechecked_before_handoff(self):
         self.ready();self.updater.installer.write_bytes(b'MZ'+b'x'*(len(INSTALLER)-2))

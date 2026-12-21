@@ -1,5 +1,5 @@
 param(
-    [ValidateSet('Inspect','Start','Firewall','Printers','Clients','Networks')][string]$Action='Inspect',
+    [ValidateSet('Inspect','Start','Firewall','RepairFirewall','Printers','Clients','Networks')][string]$Action='Inspect',
     [int]$SecurePort=5443,
     [int]$SetupPort=5080,
     [string]$HotspotAddress='',
@@ -32,18 +32,35 @@ if ($Action -eq 'Networks') {
     } catch { @{ok=$false;error='Windows could not inspect local LAN and Wi-Fi adapters.';addresses=@()} | ConvertTo-Json -Compress }
     exit
 }
-if ($Action -eq 'Firewall') {
+if ($Action -in @('Firewall','RepairFirewall')) {
     $parsedAddress=$null
     if (-not [Net.IPAddress]::TryParse($HotspotAddress,[ref]$parsedAddress) -or $parsedAddress.AddressFamily -ne [Net.Sockets.AddressFamily]::InterNetwork) { throw 'Choose a valid detected hotspot IPv4 address.' }
     $matchingAddress=Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -eq $HotspotAddress }
     if (-not $matchingAddress) { throw 'This address does not belong to the laptop.' }
     $resolvedProgram=(Resolve-Path -LiteralPath $ProgramPath).Path
+    if ($Action -eq 'RepairFirewall') {
+        try {
+            # This branch runs only after the administrator clicks Repair.
+            # Wait for elevation to finish before verifying the actual rule.
+            $repairArguments=@('-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',('"'+$PSCommandPath+'"'),
+                '-Action','Firewall','-HotspotAddress',$HotspotAddress,'-SecurePort',[string]$SecurePort,
+                '-SetupPort',[string]$SetupPort,'-ProgramPath',('"'+$resolvedProgram+'"'))
+            $repairProcess=Start-Process -FilePath 'powershell.exe' -Verb RunAs -ArgumentList $repairArguments -WindowStyle Hidden -Wait -PassThru
+            if ($repairProcess.ExitCode -ne 0) { throw 'Windows could not configure phone access. Approve the administrator prompt and try again.' }
+            # The inspection branch below verifies the new app, address and ports.
+            $Action='Inspect'
+        } catch {
+            @{ok=$false;firewall_ready=$false;error='Windows did not complete firewall repair. Approve the administrator prompt, then retry.'} | ConvertTo-Json -Compress
+            exit
+        }
+    } else {
     $ruleName='IOWO Offline Registration - Local Hotspot'
     $oldRule=Get-NetFirewallRule -DisplayName $ruleName -ErrorAction SilentlyContinue
     if ($oldRule) { $oldRule | Remove-NetFirewallRule }
     New-NetFirewallRule -DisplayName $ruleName -Direction Inbound -Action Allow -Protocol TCP -LocalPort @($SecurePort,$SetupPort) -LocalAddress $HotspotAddress -RemoteAddress LocalSubnet -Program $resolvedProgram -Profile Any | Out-Null
     @{ok=$true;message='Local hotspot firewall rule configured.'} | ConvertTo-Json -Compress
     exit
+    }
 }
 function Await-Operation($Operation,$ResultType) {
     $method=[System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object { $_.Name -eq 'AsTask' -and $_.IsGenericMethod -and $_.GetGenericArguments().Count -eq 1 -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' } | Select-Object -First 1
@@ -66,7 +83,11 @@ function Test-PhoneFirewall($Address) {
 if ($Action -eq 'Inspect' -and $HotspotAddress) {
     try {
         $present=Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -eq $HotspotAddress }
-        @{ok=[bool]$present;firewall_ready=[bool]($present -and (Test-PhoneFirewall $HotspotAddress))} | ConvertTo-Json -Compress
+        $ready=[bool]($present -and (Test-PhoneFirewall $HotspotAddress))
+        $message=if ($ready) { 'Windows allows the current app and laptop address.' } elseif (-not $present) {
+            'The saved address no longer belongs to this laptop. Retry connection to use its current Wi-Fi address.'
+        } else { 'Windows has no verified rule for this app and address. An update or network change can invalidate the old rule. Choose Repair phone connections and approve the Windows prompt.' }
+        @{ok=[bool]$present;firewall_ready=$ready;firewall_message=$message} | ConvertTo-Json -Compress
     } catch { @{ok=$false;firewall_ready=$false;error='Windows could not verify the local phone firewall rule.'} | ConvertTo-Json -Compress }
     exit
 }

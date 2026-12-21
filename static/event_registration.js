@@ -69,6 +69,11 @@
       const result = await response.json();
       if (!response.ok || !result.ok) { const failure=new Error(result.error || 'The request could not be completed. Please retry.'); failure.code=result.code; throw failure; }
       return result;
+    } catch (failure) {
+      if (failure instanceof TypeError) {
+        throw new Error('The laptop connection was interrupted; this save was not confirmed. Keep this page open and reconnect to the same Wi-Fi, even if it says “No internet”, then press the save button again. Your entries and captured photo remain on this page.');
+      }
+      throw failure;
     } finally { pendingWrites--; writeGeneration++; }
   }
   function formData(values) {
@@ -467,6 +472,85 @@
     window.addEventListener('pagehide',()=>clearTimeout(lockTimer));
   }
 
+  const releaseScanner=$('eventReleaseScanner');
+  if (releaseScanner) {
+    const video=$('eventReleaseVideo'),start=$('eventReleaseScanStart'),stop=$('eventReleaseScanStop');
+    const status=$('eventReleaseScanStatus'),result=$('eventReleaseScanResult');
+    const canvas=document.createElement('canvas'),context=canvas.getContext('2d',{willReadFrequently:true});
+    let stream=null,frameTimer=null,generation=0,saving=false;
+    function stopCamera() {
+      generation++;clearTimeout(frameTimer);
+      if (stream) stream.getTracks().forEach(track=>track.stop());
+      stream=null;video.srcObject=null;video.hidden=true;stop.hidden=true;
+      start.disabled=saving;
+    }
+    async function approve(ticket) {
+      saving=true;stopCamera();start.disabled=true;
+      status.textContent='Saving physical ID release on the laptop…';
+      try {
+        const data=await post(releaseScanner.dataset.url,formData({ticket,event_key:releaseScanner.dataset.eventKey,approve:'yes'}));
+        const person=data.attendee;
+        $('eventReleaseScanName').textContent=person.name;
+        $('eventReleaseScanDetails').textContent='#'+person.number+' · Area '+person.area+' · '+person.church;
+        result.hidden=false;result.dataset.state='success';
+        status.textContent=data.already_released?'Already released. No status change was needed.':'✓ Released — physical ID handover saved.';
+      } catch (failure) {
+        status.textContent=failure.message+' Release was not confirmed here. Check the attendee list before trying again.';
+        result.hidden=true;
+      } finally {
+        saving=false;start.disabled=false;start.textContent='Scan next ID';
+        refreshProgress();
+      }
+    }
+    function scanFrame(current) {
+      if (current!==generation || !releaseScanner.open || document.hidden) return;
+      try {
+        if (video.readyState>=2 && video.videoWidth && video.videoHeight) {
+          const scale=Math.min(1,960/Math.max(video.videoWidth,video.videoHeight));
+          canvas.width=Math.round(video.videoWidth*scale);canvas.height=Math.round(video.videoHeight*scale);
+          context.drawImage(video,0,0,canvas.width,canvas.height);
+          const pixels=context.getImageData(0,0,canvas.width,canvas.height);
+          const code=window.jsQR(pixels.data,pixels.width,pixels.height,{inversionAttempts:'dontInvert'});
+          if (code?.data) {approve(code.data);return;}
+        }
+        frameTimer=setTimeout(()=>scanFrame(current),180);
+      } catch (_) {
+        stopCamera();status.textContent='The camera image could not be read. Start scanning again or check camera permissions.';
+      }
+    }
+    start.addEventListener('click',async()=>{
+      if (saving) return;
+      stopCamera();const current=generation;
+      start.disabled=true;result.hidden=true;status.textContent='Opening the rear camera…';
+      try {
+        if (!navigator.mediaDevices?.getUserMedia) throw new Error('Camera access needs the laptop’s secure HTTPS address and a trusted certificate. Open Camera help below.');
+        if (typeof window.jsQR!=='function') throw new Error('The QR reader did not load. Reload Admin from the laptop and try again.');
+        const camera=await navigator.mediaDevices.getUserMedia({audio:false,video:{facingMode:{ideal:'environment'},width:{ideal:1280},height:{ideal:720}}});
+        if (current!==generation || !releaseScanner.open || document.hidden) {camera.getTracks().forEach(track=>track.stop());return;}
+        stream=camera;video.srcObject=stream;video.hidden=false;
+        await video.play();
+        if (current!==generation) return;
+        stop.hidden=false;status.textContent='Point at the ID QR as you hand over the card. A scan approves release.';
+        scanFrame(current);
+      } catch (failure) {
+        if (current!==generation) return;
+        stopCamera();
+        status.textContent=failure.name==='NotAllowedError'?'Camera permission was denied. Allow camera access for this laptop address, then start scanning again.':failure.name==='NotFoundError'?'No camera was found. Use a phone with a camera.':failure.message;
+      }
+    });
+    $('eventScanRelease').addEventListener('click',()=>{
+      if (!saving) {result.hidden=true;status.textContent='Ready. Start the camera when handing over an ID.';start.textContent='Start scan to approve release';}
+      releaseScanner.showModal();
+    });
+    stop.addEventListener('click',()=>{stopCamera();status.textContent='Camera stopped. No ID was submitted.';});
+    $('eventReleaseScannerClose').addEventListener('click',()=>releaseScanner.close());
+    releaseScanner.addEventListener('close',()=>{stopCamera();refreshProgress();});
+    document.addEventListener('visibilitychange',()=>{
+      if (document.hidden) {stopCamera();if (!saving) status.textContent='Camera paused. Start scanning again when ready to hand over an ID.';}
+    });
+    window.addEventListener('pagehide',stopCamera);
+  }
+
   const rows = [...document.querySelectorAll('[data-attendee-row]')];
   const printSelection = new Set();
   const releaseSelection = new Set();
@@ -480,8 +564,24 @@
   }
   if ($('eventSearch')) {
     const admin = shell.dataset.admin === '1', tbody = $('eventAttendeeRows');
+    const churchFilter=$('eventFilterChurch');
+    let churchChoicesSignature='';
     let stage = 'processing';
     const processed = row => ['paid','printed','released'].every(field => row.dataset[field] === '1');
+    function updateChurchChoices(reset=false) {
+      if (!churchFilter) return;
+      const area=$('eventFilterArea').value,selected=reset?'':churchFilter.value;
+      const churches=[...new Set(rows.filter(row=>!area || row.dataset.area===area).map(row=>row.dataset.church).filter(Boolean))];
+      // A live edit/deletion must not broaden an operator's selected church.
+      if (selected && !churches.includes(selected)) churches.push(selected);
+      churches.sort(collator.compare);
+      const signature=JSON.stringify(churches);
+      if (signature!==churchChoicesSignature) {
+        churchFilter.replaceChildren(new Option('All churches',''),...churches.map(church=>new Option(church,church)));
+        churchChoicesSignature=signature;
+      }
+      churchFilter.value=selected;
+    }
     function summary() {
       if (!admin) return;
       const completed = rows.filter(processed).length;
@@ -506,10 +606,17 @@
     }
     function filter() {
       const query = normalize($('eventSearch').value.trim()), area = $('eventFilterArea').value;
+      const byChurch=$('eventSort').value==='church';
+      if (churchFilter) {
+        $('eventChurchFilterLabel').hidden=!byChurch;churchFilter.disabled=!byChurch;
+        churchFilter.closest('.event-filters').classList.toggle('has-church-filter',byChurch);
+        if (byChurch) updateChurchChoices();else churchFilter.value='';
+      }
+      const church=byChurch?churchFilter?.value:'';
       const pendingField={payment:'paid',print:'printed',release:'released'}[$('eventAdminView')?.value];
       let count = 0;
       rows.forEach(row => {
-        row.hidden = (admin && (['jobs','finance'].includes(stage) || processed(row)!==(stage==='completed') || (pendingField && row.dataset[pendingField]==='1'))) || !normalize(row.dataset.number+' '+row.dataset.search).includes(query) || !!(area && row.dataset.area !== area);
+        row.hidden = (admin && (['jobs','finance'].includes(stage) || processed(row)!==(stage==='completed') || (pendingField && row.dataset[pendingField]==='1'))) || !normalize(row.dataset.number+' '+row.dataset.search).includes(query) || !!(area && row.dataset.area !== area) || !!(church && row.dataset.church!==church);
         if (!row.hidden) count++;
       });
       const field = $('eventSort').value;
@@ -669,7 +776,8 @@
     }
     filter();
     $('eventSearch').addEventListener('input',filter);
-    $('eventFilterArea').addEventListener('change',filter);
+    $('eventFilterArea').addEventListener('change',()=>{updateChurchChoices(true);filter();});
+    churchFilter?.addEventListener('change',filter);
     $('eventSort').addEventListener('change',filter);
     const detailsDialog = $('eventDelegateDialog');
     detailsDialog?.querySelector('[data-close-dialog]').addEventListener('click',()=>detailsDialog.close());

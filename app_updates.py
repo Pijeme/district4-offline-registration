@@ -24,6 +24,20 @@ MAX_RELEASE = 2*1024*1024
 BUSY = {'checking','downloading','preparing_install','installing'}
 
 
+def network_error_message(error, service='website'):
+    """Explain a failed manual action without exposing URLs or credentials."""
+    target='GitHub updates' if service=='updates' else 'the website'
+    if isinstance(error,requests.exceptions.SSLError):
+        reason='The HTTPS certificate for '+target+' could not be verified. Check Windows date and time and any antivirus or proxy HTTPS inspection.'
+    elif isinstance(error,requests.exceptions.ProxyError):
+        reason='The configured proxy could not connect to '+target+'. Check Windows and network proxy settings.'
+    elif isinstance(error,requests.Timeout):
+        reason='The connection to '+target+' timed out.'
+    else:
+        reason='Could not connect to '+target+'. Check that the laptop has internet access.'
+    return reason+' Local registration still works offline. Retry this action manually when internet is available.'
+
+
 def version_tuple(value):
     if not isinstance(value,str) or not re.fullmatch(r'(0|[1-9]\d{0,5})\.(0|[1-9]\d{0,5})\.(0|[1-9]\d{0,5})',value):
         raise ValueError('Update versions must use major.minor.patch.')
@@ -127,7 +141,7 @@ class AppUpdater:
                 except Cancelled:self._set(status='cancelled',message='Update cancelled. Your installed application and registrations are unchanged.')
                 except (OSError,ValueError,requests.RequestException) as error:
                     if self.cancel_event.is_set():self._set(status='cancelled',message='Update cancelled. Your installed application and registrations are unchanged.')
-                    else:self._set(status='error',message=str(error) if not isinstance(error,requests.RequestException) else 'Could not reach GitHub. Check your connection and try again manually.')
+                    else:self._set(status='error',message=str(error) if not isinstance(error,requests.RequestException) else network_error_message(error,'updates'))
                 except Exception:
                     self._set(status='error',message='The update action could not finish. Your installed version is still available; try again manually.')
             self.worker=threading.Thread(target=run,name='iowo-manual-app-update',daemon=True)

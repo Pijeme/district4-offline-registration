@@ -35,5 +35,6 @@ website_integration/app.py
 BUILD_REPORT.json
 self-test*.json
 desktop-smoke-*.json
+release-scan-smoke-*.json
 website-integration-smoke-test.json
 *-preview.png

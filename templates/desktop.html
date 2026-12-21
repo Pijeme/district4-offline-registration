@@ -66,8 +66,9 @@
           </div>
           <p id="networkAdvice" role="status"></p>
           <div id="adapterControls" hidden><label for="networkAdapter">Laptop adapter</label><select id="networkAdapter"></select><button type="button" data-action="network-inspect">Check adapters</button></div>
-          <div class="actions"><button type="button" id="connectNetwork" class="primary">Retry connection</button><button type="button" data-action="wifi-settings">Windows Wi-Fi settings</button><button type="button" data-action="hotspot-settings">Windows hotspot settings</button><button type="button" data-action="firewall">Allow phone connections</button><button type="button" data-action="verify-firewall">Verify firewall</button></div>
+          <div class="actions"><button type="button" id="connectNetwork" class="primary">Retry connection</button><button type="button" data-action="wifi-settings">Windows Wi-Fi settings</button><button type="button" data-action="hotspot-settings">Windows hotspot settings</button><button type="button" data-action="firewall">Repair phone connections</button><button type="button" data-action="verify-firewall">Verify firewall</button></div>
           <p id="networkStatus" role="status"></p>
+          <p id="phoneAccessWarning" class="notice error" role="alert" hidden></p>
         </div>
         <p id="phoneUnavailable" class="error" hidden>Phone hosting is not ready. Prepare the selected connection, then allow phone connections through the firewall.</p>
         <div class="qr-grid" id="phoneCodes">

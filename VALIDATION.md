@@ -1,4 +1,71 @@
-# Validation — 20 December 2026
+# Validation — 22 December 2026
+
+## Version 0.3.12 Church dropdown beside Area
+
+- All 108 temporary-data regression tests pass. The source and packaged desktop
+  walkthroughs pass, including the existing manual print, release and scanner
+  flows. New browser checks verify Church appears only with Church name sorting,
+  sits beside Area (also at a 420px phone width), filters the list, combines with
+  search, narrows its choices by area, and safely displays literal church names.
+- Existing bulk print/release selections exclude hidden attendees. Live edits
+  retain a selected church even when it has no results; changing the sort clears
+  and hides the church filter. Changing Area resets the church choice explicitly.
+- The packaged launcher, template, scripts and styles match the final source.
+  Website integration copies remain identical. The feature reads existing roster
+  data and adds no event-management controls, printing or website transfers.
+- Isolated installation, full/update-only upgrades, installed-app self-test and
+  uninstall pass. Full/update installers are built locally, with synthetic data
+  preserved and no change to the live installed application or registrations.
+
+## Version 0.3.11 mobile Scan to release
+
+- All 108 temporary-data tests pass. New scan tests cover authenticated remote
+  workers, CSRF/origin/handover approval, current-event matching, invalid QR data,
+  deleted/draft/missing tickets, payment and physical-print requirements,
+  concurrent workers, duplicate scans, lost-response retries, stale manual edits,
+  live roster updates and the existing synchronization payload. Scans preserve
+  ticket UUIDs, creation timestamps, attendee numbers and images.
+- The focused scanner walkthrough and full source and packaged WebView2 walkthroughs pass.
+  A synthetic canvas camera shows an ID produced by the existing renderer to the
+  locally bundled jsQR decoder and approves the real local release endpoint.
+  Checks cover denied permission, close/late permission cleanup, one POST per
+  deliberate scan, connection failure without retry and duplicate idempotence.
+- The scanner control is disabled until a website event is cached. The bundled
+  launcher, registration module, scanner scripts/styles, template and decoder
+  license match their source files; packages exclude live runtime data.
+- The refreshed packaged scanner walkthrough passes. Isolated fresh install,
+  full/update-only upgrades, installed-app self-test and uninstall pass with
+  synthetic data and unrelated files preserved. Full/update installers are in
+  `dist`; the live installed application and registrations were not replaced.
+- Workers start scanning explicitly and scan at physical handover; this scan is
+  their approval. Existing list-based release, undo and manual print-confirmation
+  controls remain available. The decoder and Apache-2.0 license are packaged
+  locally; QR URLs are parsed without visiting them. Website transfers remain
+  manual laptop-administrator actions. Both integration copies remain identical.
+- Physical Android/iPhone camera permission, autofocus and certificate trust on
+  the event network still need an equipment check; automated camera tests use
+  synthetic frames and never operate a physical camera or printer.
+
+## Version 0.3.10 startup lock handling
+
+- The local startup traceback identifies a read of the locked first byte in
+  `application.lock`. Both launcher paths now acquire that lock before accessing
+  the byte. The lock file stays in the runtime data folder and is never replaced
+  or deleted to bypass another instance.
+- All 99 temporary-data tests pass. Five Windows lock tests cover empty/existing
+  files, cross-process exclusion, compatibility with older versions, reopening,
+  abrupt exit, actual access denial and cleanup after unexpected I/O errors.
+- Source and packaged WebView2 walkthroughs pass. The packaged launcher matches
+  the final source. Firewall checks and synthetic update success/failure rollback
+  checks pass. Packaged files exclude live runtime data; certifi's public trust
+  roots remain included. Both website integration copies remain identical.
+- Startup messages distinguish duplicate launches from file access failures and
+  include the local diagnostic log path. Version 0.3.10 full/update installers
+  are built locally; the live installed application and attendee records were not
+  replaced by this work.
+- The isolated version 0.3.10 installer passes fresh install, full upgrade,
+  update-only upgrade, installed-app self-test and uninstall checks, preserving
+  the synthetic data marker and unrelated user file.
 
 ## Version 0.3.7 Finance and PDF export
 
@@ -461,3 +528,31 @@ The sections below record earlier builds and are historical after this rollback.
 
 All demonstration registrations and test photos are synthetic. They are not
 included as live registration data in the executable.
+## Version 0.3.9 connection repair
+
+- Confirmed that the installed phone listener was healthy while its firewall rule
+  still referenced an older executable and a different laptop address. Repaired
+  the running version's rule through an explicit administrator action.
+- The connection page now flags unverified phone access. Repair waits for Windows
+  approval and verifies the current application, address and both local ports;
+  cancellation leaves the step unfinished. Synthetic PowerShell checks cover
+  an old executable, changed address, missing port, successful repair and cancellation.
+- Saved Wi-Fi adapters recover their changed DHCP address on reopening. Adapter
+  recovery, registration and the guided setup checks never contact the website.
+- All 94 Python tests passed with temporary data. Six simultaneous HTTPS clients
+  saved details/photos and confirmed registrations with website calls forbidden;
+  repeated confirmation preserved unique attendee numbering and registration identity.
+- Network errors distinguish certificate, proxy, timeout and internet failures.
+  Phone save errors retain their HTTP status and show the server's explanation.
+  Interrupted browser saves keep entered details/photo on the page for manual retry.
+- Synthetic update success, failure/wrong-version rollback and restart checks passed.
+  The isolated installer checks passed installation, upgrade, update-only installation,
+  installed-app self-test, uninstall and preservation of temporary records.
+- The desktop smoke test uses a computed future version rather than a fixed release,
+  so raising the application version does not turn its simulated update into an old one.
+- The final packaged WebView2 smoke test passed, including manual-only updates,
+  verified installer download, network-mode switching and the existing registration,
+  finance, printing and release controls. Version 0.3.9 was installed alongside the
+  running app, and its installed bytes/version and Desktop shortcut were verified.
+  Phone firewall access was verified for the new version while retaining the old
+  version's local access until the operator finishes their current work.

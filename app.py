@@ -33,9 +33,11 @@ import requests
 from flask import (Flask, abort, flash, g, jsonify, redirect, render_template,
                    render_template_string, request, send_file, session, url_for)
 from werkzeug.security import check_password_hash, generate_password_hash
+from werkzeug.exceptions import HTTPException
 from flask.sessions import SecureCookieSessionInterface
 
 import registration_sync as exchange
+from app_updates import network_error_message
 
 APP_ROOT = Path(getattr(sys, '_MEIPASS', Path(__file__).resolve().parent))
 DEFAULT_DATA = Path(os.environ.get('IOWO_DATA_DIR') or
@@ -237,7 +239,7 @@ def local_response_headers(response):
     response.headers['X-Content-Type-Options'] = 'nosniff'
     response.headers['Referrer-Policy'] = 'same-origin'
     if request.method == 'POST' and response.status_code < 400 and (request.endpoint or '').startswith('event_'):
-        audit(request.endpoint, str((request.view_args or {}).get('key', '')))
+        audit(request.endpoint, str(getattr(g,'event_audit_key','') or (request.view_args or {}).get('key', '')))
         get_db().commit()
     return response
 
@@ -1403,6 +1405,52 @@ def event_status(key):
     return jsonify(ok=True,revision=revision+1,**{field:value})
 
 
+@app.post('/event-registration/admin/release/scan')
+def event_release_scan():
+    """A signed-in worker's deliberate handover scan approves one local release."""
+    event_guard(admin=True)
+    if request.form.get('approve')!='yes':
+        return jsonify(ok=False,error='Start Scan to release only when handing over the physical ID.'),400
+    ticket=request.form.get('ticket','').strip()
+    try:
+        scanned=urlsplit(ticket) if 0<len(ticket)<=2048 else None
+        origins={urlsplit(request.host_url).netloc.lower(),urlsplit(CCM_BASE_URL).netloc.lower(),
+                 urlsplit(load_settings().get('website_url','')).netloc.lower()}
+        match=re.fullmatch(r'/event-registration/ticket/([a-f0-9]{32})/?',scanned.path) if scanned else None
+        valid=bool(match and scanned.netloc and scanned.scheme in ('https','http') and scanned.netloc.lower() in origins
+                   and not scanned.username and not scanned.password and not scanned.query and not scanned.fragment)
+    except ValueError:
+        valid=False
+    if not valid:
+        return jsonify(ok=False,error='This is not an event ID ticket QR. Scan the QR printed on the ID.'),400
+    event_tables()
+    db=get_db()
+    db.execute('BEGIN IMMEDIATE')
+    try:
+        event=event_current()
+        if not event or request.form.get('event_key')!=event['key']:
+            return jsonify(ok=False,error='The active event changed. Reload Admin before scanning another ID.'),409
+        attendee=db.execute("""SELECT key,number,name,area,church,paid,physical_printed,released,revision
+            FROM event_attendees WHERE key=? AND event_id=? AND complete=1 AND deleted_at=''""",
+            (match[1],event['id'])).fetchone()
+        if not attendee:
+            return jsonify(ok=False,error='This ticket is not registered in this laptop\'s active event. Ask the laptop administrator to check the event and manually download missing registrations.'),404
+        if not (attendee['paid'] and attendee['physical_printed']):
+            return jsonify(ok=False,error='Confirm payment and physical ID printing before releasing this ID.'),400
+        person=dict(attendee)
+        already_released=bool(person['released'])
+        if not already_released:
+            db.execute("UPDATE event_attendees SET released=1,revision=revision+1,updated_at=? WHERE key=?",
+                       (utc_now_iso(),person['key']))
+            person.update(released=1,revision=person['revision']+1)
+        db.commit()
+        g.event_audit_key=person['key']
+        return jsonify(ok=True,already_released=already_released,attendee=person)
+    finally:
+        if db.in_transaction:
+            db.rollback()
+
+
 
 @app.post('/event-registration/admin/print/prepare')
 def event_print_prepare():
@@ -1858,7 +1906,16 @@ def offline_value_error(exc):
 @app.errorhandler(requests.RequestException)
 def offline_network_error(exc):
     get_db().rollback()
-    return jsonify(ok=False, error='The website could not be reached securely. Your local data is unchanged; retry manually.'), 503
+    return jsonify(ok=False, error=network_error_message(exc)), 503
+
+
+@app.errorhandler(HTTPException)
+def registration_http_error(exc):
+    # Phone saves must show the actual validation/access error rather than
+    # treating an HTML error page as an unexplained connection failure.
+    if request.method=='POST' and request.path.startswith('/event-registration/'):
+        return jsonify(ok=False,error=exc.description),exc.code
+    return exc
 
 
 @app.get('/offline/sync')

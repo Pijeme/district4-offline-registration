@@ -29,6 +29,7 @@ records, website authorization and setup choices stay in the separate data folde
 
    ```powershell
    .venv\Scripts\python -m unittest discover -s tests -v
+   powershell -NoProfile -ExecutionPolicy Bypass -File tests\Test-PhoneFirewall.ps1
    powershell -NoProfile -ExecutionPolicy Bypass -File tests\Test-AppUpdateHandoff.ps1
    powershell -NoProfile -ExecutionPolicy Bypass -File Build-Installer.ps1 -RebuildApp
    powershell -NoProfile -ExecutionPolicy Bypass -File Test-Installer.ps1

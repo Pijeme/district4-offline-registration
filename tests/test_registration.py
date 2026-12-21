@@ -7,6 +7,7 @@ import re
 import socket
 import time
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import threading
@@ -100,6 +101,43 @@ class RegistrationFixture(unittest.TestCase):
         return key,token
 
 class RegistrationTests(RegistrationFixture):
+    def test_six_phones_save_details_photos_and_confirm_over_offline_https(self):
+        with tempfile.TemporaryDirectory() as directory:
+            certificates=launcher.ensure_certificates(directory,[])
+            server=launcher.start_server(core.app,'127.0.0.1',0,certificates)
+            self.addCleanup(server.stop)
+            base='https://127.0.0.1:'+str(server.socket.getsockname()[1])
+            def register(index):
+                with requests.Session() as phone:
+                    phone.trust_env=False
+                    phone.verify=str(certificates['ca'])
+                    page=phone.get(base+'/event-registration',timeout=10)
+                    self.assertEqual(page.status_code,200)
+                    csrf=re.search(r'name="csrf_token" value="([^"]+)"',page.text).group(1)
+                    key=re.search(r'name="form_key" value="([^"]+)"',page.text).group(1)
+                    details=phone.post(base+'/event-registration/details',data=dict(csrf_token=csrf,event_id=self.event_id,
+                        event_key=EVENT,form_key=key,name='Offline phone '+str(index),birthday='1990-01-01',
+                        contact='',area='1',church_key=self.church),timeout=20)
+                    self.assertEqual(details.status_code,200,details.text)
+                    photo=phone.post(base+'/event-registration/photo/'+key,data=dict(csrf_token=csrf,camera_capture='1'),
+                        files={'photo':('capture.png',PHOTO,'image/png')},timeout=20)
+                    self.assertEqual(photo.status_code,200,photo.text)
+                    review=phone.get(base+photo.json()['redirect'],timeout=20)
+                    self.assertEqual(review.status_code,200,review.text)
+                    revision=re.search(r'name="revision" value="(\d+)"',review.text).group(1)
+                    for _ in range(2):
+                        confirmed=phone.post(base+'/event-registration/review/'+key,
+                            data=dict(csrf_token=csrf,revision=revision),timeout=20)
+                        self.assertEqual(confirmed.status_code,200,confirmed.text)
+                    return key
+            try:
+                with patch('app.website_request',side_effect=AssertionError('Phone registration must stay offline')):
+                    with ThreadPoolExecutor(max_workers=6) as pool:keys=list(pool.map(register,range(6)))
+                people=[self.db_person(key) for key in keys]
+                self.assertEqual(sorted(person['number'] for person in people),list(range(1,7)))
+                self.assertTrue(all(person['complete'] and person['photo'] for person in people))
+            finally:server.stop()
+
     def test_fresh_install_waits_for_website_instead_of_creating_a_seed_event(self):
         with tempfile.TemporaryDirectory() as directory,patch.dict(core.app.config,DATA_DIR=directory,DATABASE=str(Path(directory)/'fresh.db')):
             with core.app.app_context():
@@ -117,6 +155,15 @@ class RegistrationTests(RegistrationFixture):
             person=self.db_person(key)
             confirmed=self.client.post('/event-registration/review/'+key,data=dict(csrf_token=token,revision=person['revision']))
             self.assertEqual(confirmed.status_code,200,confirmed.data)
+
+    def test_phone_save_errors_preserve_http_status_and_explain_expired_form(self):
+        response=self.client.post('/event-registration/details',data=dict(csrf_token='expired'))
+        self.assertEqual(response.status_code,400)
+        self.assertFalse(response.json['ok'])
+        self.assertIn('Reload Event Registration',response.json['error'])
+        response=self.client.post('/event-registration/photo/'+'f'*32,data=dict(csrf_token=self.csrf()['X-CSRF-Token']))
+        self.assertEqual(response.status_code,403)
+        self.assertFalse(response.json['ok'])
 
     def test_draft_review_and_confirmation_are_owned_numbered_and_idempotent(self):
         key,token=self.registration()
@@ -247,6 +294,129 @@ class RegistrationTests(RegistrationFixture):
         self.assertEqual(self.db_person(person['key'])['name'],'Test Delegate')
         self.assertTrue((self.root/'event_assets'/self.photo).is_file())
         self.assertFalse(pending.exists())
+
+
+class ReleaseScanTests(RegistrationFixture):
+    url='/event-registration/admin/release/scan'
+
+    def scan(self,key,client=None,**changes):
+        client=client or self.client
+        payload=dict(ticket='https://iowod4tool.coresite.pro/event-registration/ticket/'+key,event_key=EVENT,approve='yes')
+        payload.update(changes)
+        return client.post(self.url,headers=self.csrf(client,admin=True),data=payload,
+                           environ_overrides={'REMOTE_ADDR':'192.168.137.12'})
+
+    def test_phone_scan_releases_original_ticket_and_updates_live_roster_and_sync_data(self):
+        person=self.create_person(paid=1,physical_printed=1,printed=1)
+        before=self.db_person(person['key'])
+        headers=self.csrf(admin=True)
+        progress=self.client.get('/event-registration/progress?admin=1&list=1').json
+        with patch.object(core,'website_request',side_effect=AssertionError('No website exchange on scan')):
+            response=self.scan(person['key'])
+        self.assertEqual(response.status_code,200,response.text)
+        self.assertFalse(response.json['already_released'])
+        self.assertEqual(response.json['attendee']['released'],1)
+        after=self.db_person(person['key'])
+        self.assertEqual(after['revision'],before['revision']+1)
+        for field in ('key','created_at','number','photo','paid','physical_printed'):
+            self.assertEqual(after[field],before[field],field)
+        refreshed=self.client.get('/event-registration/progress?admin=1&list=1&cursor='+progress['cursor']).json
+        self.assertTrue(refreshed['changed'])
+        self.assertEqual(refreshed['attendees'][0]['released'],1)
+        with core.app.app_context():
+            self.assertEqual(core.local_document(after)['released'],1)
+            record=core.get_db().execute("SELECT ticket_key FROM offline_activity WHERE action='event_release_scan'").fetchone()
+            self.assertEqual(record['ticket_key'],person['key'])
+
+    def test_scan_requires_admin_csrf_same_origin_and_explicit_handover_approval(self):
+        person=self.create_person(paid=1,physical_printed=1)
+        payload=dict(ticket='https://iowod4tool.coresite.pro/event-registration/ticket/'+person['key'],event_key=EVENT,approve='yes')
+        anonymous=core.app.test_client()
+        self.assertEqual(anonymous.post(self.url,data=payload,headers=self.csrf(anonymous)).status_code,403)
+        headers=self.csrf(admin=True)
+        self.assertEqual(self.client.post(self.url,data=payload).status_code,400)
+        self.assertEqual(self.client.post(self.url,data=payload,headers={**headers,'Origin':'https://evil.test'}).status_code,403)
+        self.assertEqual(self.scan(person['key'],approve='').status_code,400)
+        with self.client.session_transaction() as state:state['event_admin_until']=time.time()-1
+        self.assertEqual(self.client.post(self.url,data=payload,headers=headers).status_code,403)
+        self.assertEqual(self.db_person(person['key'])['released'],0)
+
+    def test_unpaid_and_unprinted_ids_are_never_released_or_marked_printed(self):
+        for paid,printed in ((0,0),(0,1),(1,0)):
+            with self.subTest(paid=paid,printed=printed):
+                person=self.create_person(paid=paid,physical_printed=printed,printed=1)
+                before=self.db_person(person['key'])
+                response=self.scan(person['key'])
+                self.assertEqual(response.status_code,400,response.text)
+                self.assertIn('payment and physical',response.json['error'])
+                self.assertEqual(self.db_person(person['key']),before)
+
+    def test_repeat_scan_after_lost_response_is_idempotent(self):
+        person=self.create_person(paid=1,physical_printed=1)
+        self.assertEqual(self.scan(person['key']).status_code,200)
+        after=self.db_person(person['key'])
+        response=self.scan(person['key'])
+        self.assertEqual(response.status_code,200)
+        self.assertTrue(response.json['already_released'])
+        self.assertEqual(self.db_person(person['key']),after)
+
+    def test_concurrent_workers_release_once(self):
+        person=self.create_person(paid=1,physical_printed=1)
+        clients=[core.app.test_client() for _ in range(6)]
+        for client in clients:self.csrf(client,admin=True)
+        with ThreadPoolExecutor(max_workers=6) as workers:
+            responses=list(workers.map(lambda client:self.scan(person['key'],client),clients))
+        self.assertEqual([response.status_code for response in responses],[200]*6)
+        self.assertEqual(sum(not response.json['already_released'] for response in responses),1)
+        self.assertEqual(self.db_person(person['key'])['revision'],2)
+
+    def test_stale_event_deleted_draft_missing_and_other_event_tickets_are_rejected(self):
+        ready=self.create_person(paid=1,physical_printed=1)
+        self.assertEqual(self.scan(ready['key'],event_key='b'*32).status_code,409)
+        draft=self.create_person(complete=0,paid=1,physical_printed=1)
+        deleted=self.create_person(deleted_at=core.utc_now_iso(),paid=1,physical_printed=1)
+        with core.app.app_context():
+            db=core.get_db()
+            db.execute('''INSERT INTO registration_events
+                (key,name,kind,start_date,end_date,theme,scripture,background,active,created_at,updated_at)
+                VALUES (?,?,?,?,?,?,?,?,0,?,?)''',('b'*32,'Previous event','District Convention','2025-01-01','2025-01-02','','','',core.utc_now_iso(),core.utc_now_iso()))
+            previous_id=db.execute("SELECT id FROM registration_events WHERE key=?",('b'*32,)).fetchone()[0]
+            db.commit()
+        previous=self.create_person(event_id=previous_id,paid=1,physical_printed=1)
+        for person in (draft,deleted,previous,dict(key='f'*32)):
+            with self.subTest(key=person['key']):
+                self.assertEqual(self.scan(person['key']).status_code,404)
+        self.assertEqual(self.db_person(ready['key'])['released'],0)
+
+    def test_invalid_qrs_cannot_navigate_fetch_or_change_status(self):
+        person=self.create_person(paid=1,physical_printed=1)
+        valid='https://iowod4tool.coresite.pro/event-registration/ticket/'+person['key']
+        for ticket in ('',person['key'],'javascript:alert(1)',valid.replace('ticket/','release/'),
+                       valid.replace('iowod4tool.coresite.pro','evil.test'),valid+'?auto=1',valid+'#scan',
+                       valid.replace('https://','https://worker@'),'x'*2049,'https://[broken'):
+            with self.subTest(ticket=ticket[:90]):
+                self.assertEqual(self.scan(person['key'],ticket=ticket).status_code,400)
+        self.assertEqual(self.db_person(person['key'])['released'],0)
+
+    def test_local_ticket_url_works_and_stale_manual_edits_conflict_after_scan(self):
+        person=self.create_person(paid=1,physical_printed=1)
+        response=self.scan(person['key'],ticket='http://localhost/event-registration/ticket/'+person['key'])
+        self.assertEqual(response.status_code,200,response.text)
+        status_url='/event-registration/admin/status/'+person['key']
+        self.assertEqual(self.client.post(status_url,headers=self.csrf(admin=True),
+            data=dict(field='released',value=0,confirm='yes',revision=1)).status_code,409)
+        self.assertEqual(self.db_person(person['key'])['released'],1)
+
+    def test_scanner_is_available_to_signed_in_mobile_workers_and_reader_is_local(self):
+        self.csrf(admin=True)
+        page=self.client.get('/event-registration?tab=admin')
+        for control in ('eventScanRelease','eventReleaseScanner','eventReleaseVideo','eventReleaseScanStart'):
+            self.assertIn('id="'+control+'"',page.text)
+        self.assertIn('/static/vendor/jsqr-1.4.0.js',page.text)
+        self.assertNotIn('cdn.jsdelivr',page.text)
+        self.assertNotIn('id="eventScanRelease"',core.app.test_client().get('/event-registration?tab=admin').text)
+        with self.client.get('/static/vendor/jsqr-1.4.0.js') as reader:
+            self.assertEqual(reader.status_code,200)
 
 
 class FinanceTests(RegistrationFixture):
@@ -675,6 +845,18 @@ class WebsiteExchangeTests(RegistrationFixture):
         self.assertTrue(progress['failed']);self.assertTrue(progress['done'])
         self.assertEqual(progress['completed'],0);self.assertIsNone(progress['total'])
 
+    def test_manual_download_distinguishes_network_failures_without_exposing_details(self):
+        headers=self.csrf(admin=True)
+        for error,expected in [(requests.exceptions.SSLError('private diagnostic'),'certificate'),
+                (requests.Timeout('private diagnostic'),'timed out'),
+                (requests.ConnectionError('private diagnostic'),'internet access')]:
+            with patch('app.requests.request',side_effect=error) as network:
+                result=self.client.post('/offline/sync/download/prepare',headers=headers)
+                self.assertEqual(result.status_code,503)
+                self.assertIn(expected,result.json['error'])
+                self.assertNotIn('private diagnostic',result.json['error'])
+                self.assertEqual(network.call_count,1)
+
     def test_lost_upload_acknowledgement_retries_without_duplicate_registration(self):
         person=self.create_person()
         headers=self.csrf(admin=True)
@@ -828,6 +1010,100 @@ class WebsiteExchangeTests(RegistrationFixture):
         page=self.client.get('/offline/sync')
         for control in ['remoteEvent','linkEventForm','data-activate-event']:
             self.assertNotIn(control,page.text)
+
+
+@unittest.skipUnless(os.name=='nt','Windows application byte-range locking')
+class ApplicationLockTests(unittest.TestCase):
+    def test_empty_and_existing_locks_exclude_other_processes_and_allow_reopening(self):
+        script='''
+import sys
+import launcher
+try:
+    handle=launcher.acquire_application_lock(sys.argv[1])
+except RuntimeError as exc:
+    print(str(exc))
+    sys.exit(23)
+else:
+    handle.close()
+'''
+        with tempfile.TemporaryDirectory(prefix='iowo-lock-test-') as directory:
+            path=Path(directory)/'application.lock'
+            for content in (b'',b'0'):
+                with self.subTest(content=content):
+                    path.write_bytes(content)
+                    handle=launcher.acquire_application_lock(path)
+                    try:
+                        child=subprocess.run([sys.executable,'-c',script,str(path)],
+                            cwd=core.APP_ROOT,capture_output=True,text=True,timeout=30,
+                            creationflags=subprocess.CREATE_NO_WINDOW)
+                        self.assertEqual(child.returncode,23,child.stderr)
+                        self.assertIn('already running',child.stdout)
+                        self.assertNotIn('Permission denied',child.stdout)
+                    finally:
+                        handle.close()
+                    with launcher.acquire_application_lock(path):
+                        pass
+                    self.assertEqual(path.read_bytes(),content)
+
+    def test_abrupt_process_exit_releases_lock_without_deleting_file(self):
+        with tempfile.TemporaryDirectory(prefix='iowo-lock-test-') as directory:
+            path=Path(directory)/'application.lock'
+            child=subprocess.run([sys.executable,'-c',
+                'import os,sys,launcher; handle=launcher.acquire_application_lock(sys.argv[1]); os._exit(0)',str(path)],
+                cwd=core.APP_ROOT,capture_output=True,text=True,timeout=30,
+                creationflags=subprocess.CREATE_NO_WINDOW)
+            self.assertEqual(child.returncode,0,child.stderr)
+            with launcher.acquire_application_lock(path):
+                pass
+            self.assertTrue(path.exists())
+
+    def test_lock_held_by_previous_versions_is_respected_before_starting_server(self):
+        import msvcrt
+        script='''
+import os,sys
+os.environ['IOWO_DATA_DIR']=sys.argv[1]
+import app,launcher
+host=launcher.DesktopHost(app)
+try:
+    host.start()
+except RuntimeError as exc:
+    print(str(exc))
+    sys.exit(23)
+finally:
+    host.stop()
+'''
+        with tempfile.TemporaryDirectory(prefix='iowo-lock-test-') as directory:
+            path=Path(directory)/'application.lock'
+            path.write_bytes(b'0')
+            with path.open('r+b') as legacy_handle:
+                msvcrt.locking(legacy_handle.fileno(),msvcrt.LK_NBLCK,1)
+                child=subprocess.run([sys.executable,'-c',script,directory],
+                    cwd=core.APP_ROOT,capture_output=True,text=True,timeout=30,
+                    creationflags=subprocess.CREATE_NO_WINDOW)
+            self.assertEqual(child.returncode,23,child.stderr)
+            self.assertIn('already running',child.stdout)
+            self.assertNotIn('Permission denied',child.stdout)
+
+    def test_access_denial_is_not_reported_as_another_running_instance(self):
+        with tempfile.TemporaryDirectory(prefix='iowo-lock-test-') as directory:
+            with self.assertRaises(PermissionError) as raised:
+                launcher.acquire_application_lock(directory)
+            message=launcher.startup_error_message(raised.exception,Path(directory)/'application.log')
+            self.assertIn('Windows denied access',message)
+            self.assertIn(directory,message)
+            self.assertNotIn('already running',message)
+            self.assertNotIn('WebView2',message)
+
+    def test_unexpected_lock_errors_close_handle_and_keep_original_cause(self):
+        import errno
+        import msvcrt
+        handle=Mock()
+        error=OSError(errno.EIO,'Synthetic I/O failure')
+        with patch('builtins.open',return_value=handle),patch.object(msvcrt,'locking',side_effect=error):
+            with self.assertRaises(OSError) as raised:
+                launcher.acquire_application_lock('unused.lock')
+        self.assertIs(raised.exception,error)
+        handle.close.assert_called_once()
 
 
 class DesktopTests(RegistrationFixture):
@@ -1076,6 +1352,45 @@ class DesktopTests(RegistrationFixture):
             self.host.prepare()
             self.assertEqual(self.host.state['progress'],100)
             self.assertTrue(self.host.state['server_ready'])
+
+    def test_saved_wifi_adapter_recovers_changed_dhcp_address_offline(self):
+        settings=core.load_settings();settings.update(phone_network_mode='wifi',phone_network_priority='wifi-first-v1',
+            phone_network_address='192.168.1.99',phone_network_adapter='saved-adapter');core.save_settings(settings)
+        interfaces=[dict(IPAddress='192.168.1.20',InterfaceAlias='Wi-Fi',InterfaceGuid='saved-adapter',kind='wifi'),
+                    dict(IPAddress='10.0.0.5',InterfaceAlias='Other Wi-Fi',InterfaceGuid='other-adapter',kind='wifi')]
+        def inspect(action,**options):
+            return dict(ok=True,addresses=interfaces) if action=='Networks' else dict(ok=True,firewall_ready=False,firewall_message='Repair required')
+        with patch('launcher.windows_info',side_effect=inspect),patch('launcher.current_wifi_details',return_value={}),\
+                patch('launcher.start_server',side_effect=lambda *args:Mock()),\
+                patch('launcher.local_health',return_value=dict(application='IOWO Offline Registration')),\
+                patch('requests.request',side_effect=AssertionError('Local DHCP recovery must stay offline')):
+            self.host.prepare_phones()
+        self.assertEqual(self.host.state['phone_url'],'https://192.168.1.20:5443/')
+        self.assertEqual(core.load_settings()['phone_network_address'],'192.168.1.20')
+        self.assertEqual(core.load_settings()['phone_network_adapter'],'saved-adapter')
+        self.assertFalse(self.host.state['firewall_ready'])
+        self.assertTrue(any(check['check']=='Phone firewall' and not check['ok'] for check in self.host.state['checks']))
+
+    def test_firewall_repair_is_explicit_authenticated_and_verifies_before_completion(self):
+        self.host.state.update(hotspot_ready=True,local_address='192.168.1.20',port=5443,firewall_ready=False)
+        with patch('launcher.windows_info',return_value=dict(ok=True,firewall_ready=True)) as helper:
+            self.assertEqual(self.desktop_post('action/firewall').status_code,403)
+            helper.assert_not_called()
+            self.unlock()
+            self.assertEqual(self.desktop_post('action/firewall').status_code,200)
+            deadline=time.monotonic()+5
+            while self.host.busy and time.monotonic()<deadline:time.sleep(.01)
+            self.assertFalse(self.host.busy)
+            self.assertTrue(self.host.state['firewall_ready'])
+            self.assertEqual(core.load_settings()['desktop_setup']['firewall']['status'],'done')
+            helper.assert_called_once_with('RepairFirewall',SecurePort=5443,
+                ProgramPath=str(Path(sys.executable).resolve()),HotspotAddress='192.168.1.20')
+        with patch('launcher.windows_info',return_value=dict(ok=False,firewall_ready=False,error='Repair cancelled')):
+            self.assertEqual(self.desktop_post('action/firewall').status_code,200)
+            deadline=time.monotonic()+5
+            while self.host.busy and time.monotonic()<deadline:time.sleep(.01)
+            self.assertFalse(self.host.state['firewall_ready'])
+            self.assertEqual(self.host.state['error'],'Repair cancelled')
 
     def test_admin_transfer_buttons_are_desktop_only_and_page_loads_do_not_transfer(self):
         with patch('requests.request',side_effect=AssertionError('Pages and previews must not exchange online')):
