@@ -25,7 +25,7 @@ Then use `Install.cmd`, or run `Run from source.cmd` to develop without building
 Microsoft WebView2 Runtime must be installed on the laptop.
 
 To send the software to another Windows 10/11 x64 laptop, share just
-**`dist\IOWO Offline Registration Setup 0.3.7.exe`**. This setup wizard installs the
+**`dist\IOWO Offline Registration Setup 0.3.8.exe`**. This setup wizard installs the
 application, Desktop and Start Menu shortcuts, and Windows Apps uninstall support.
 It includes Microsoft's offline WebView2 installer and installs the runtime only
 if missing. Python and a separate runtime download are not needed. No attendee
@@ -34,7 +34,7 @@ The recipient creates their own software password and signs into the website's
 event-admin account for the first event download; that step needs internet access.
 
 - **Run immediately:** open `Start IOWO Offline Registration.cmd` or
-  `dist\IOWO Offline Registration 0.3.7.exe`.
+  `dist\IOWO Offline Registration 0.3.8.exe`.
 - **Install for your Windows user:** double-click `Install.cmd`. It copies the
   executable into your user Programs folder and creates Desktop/Start Menu
   shortcuts. Administrator installation rights and a separate Python installation

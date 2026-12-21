@@ -1,0 +1,53 @@
+name: Publish offline registration 0.3.8
+on:
+  push:
+    branches: [release/v0.3.8]
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: windows-2025
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Build and test Windows installers
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python -m venv .venv
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          .venv\Scripts\python.exe -m pip install -r requirements-build.txt
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          .venv\Scripts\python.exe -m unittest discover -s tests -v
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          .\tests\Test-AppUpdateHandoff.ps1
+          .\Build-Installer.ps1 -RebuildApp
+          .\Test-Installer.ps1
+          $report = Join-Path $env:RUNNER_TEMP 'desktop-smoke.json'
+          $app = Start-Process -FilePath 'dist\IOWO Offline Registration 0.3.8.exe' -ArgumentList "--desktop-smoke-test --report `"$report`"" -Wait -PassThru
+          if ($app.ExitCode -ne 0 -or -not (Get-Content -Raw $report | ConvertFrom-Json).ok) { throw 'Packaged desktop smoke test failed.' }
+      - name: Publish verified update
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = 'v0.3.8'
+          $update = 'dist/IOWO-Offline-Registration-Update.exe'
+          $setup = 'dist/IOWO Offline Registration Setup 0.3.8.exe'
+          gh release create $tag --target $env:GITHUB_SHA --draft --title 'IOWO Offline Registration 0.3.8' --notes 'Finance opens for editing after laptop Admin sign-in. Mobile Releasing can scan existing printed ID QR codes over the local connection.'
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          gh release upload $tag $update $setup
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $release = gh api "repos/$env:GITHUB_REPOSITORY/releases/tags/$tag" | ConvertFrom-Json
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          foreach ($file in @($update, $setup)) {
+            $asset = $release.assets | Where-Object name -eq (Split-Path -Leaf $file)
+            $digest = 'sha256:' + (Get-FileHash -Algorithm SHA256 $file).Hash.ToLowerInvariant()
+            if (!$asset -or $asset.digest -ne $digest -or $asset.size -ne (Get-Item $file).Length) { throw "Release asset verification failed for $file" }
+          }
+          gh release edit $tag --draft=false --latest
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }

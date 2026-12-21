@@ -35,7 +35,7 @@ from PIL import Image, ImageTk
 
 ROOT = Path(getattr(sys, '_MEIPASS', Path(__file__).resolve().parent))
 TITLE = 'IOWO District 4 · Offline Registration'
-APP_VERSION='0.3.7'
+APP_VERSION='0.3.8'
 
 
 def local_health(url,ca_file):
