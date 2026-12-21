@@ -1446,9 +1446,7 @@ def desktop_smoke_test(host,report):
         host.core.get_db().execute('UPDATE registration_events SET next_number=3 WHERE id=?',(event_id,))
         host.core.get_db().execute('UPDATE event_attendees SET paid=1 WHERE event_id=? AND number=1',(event_id,))
         host.core.get_db().commit()
-        settings=host.core.load_settings();settings.update(website_event_key=event['key'],website_token='1'*64,
-            website_admin_password_hash=host.core.generate_password_hash('SyntheticFinancePass!'),
-            website_admin_password_origin=settings['website_url'])
+        settings=host.core.load_settings();settings.update(website_event_key=event['key'],website_token='1'*64)
         host.core.save_settings(settings)
         host.mark_step('event','done')
         return dict(ok=True,message='Temporary website active event downloaded')
@@ -1676,15 +1674,7 @@ def desktop_smoke_test(host,report):
             host.core.get_db().commit()
         action("document.getElementById('adminFrame').contentDocument.getElementById('eventFinanceTab').click()",
                "document.getElementById('adminFrame').contentDocument.querySelectorAll('#eventFinanceChurchRows input').length===2")
-        result['finance_tab_and_readonly_inputs']=window.evaluate_js("(()=>{const d=document.getElementById('adminFrame').contentDocument;return !d.getElementById('eventFinancePanel').hidden&&d.querySelector('.event-roster-wrap').hidden&&d.querySelector('.event-bulk-print').hidden&&d.getElementById('eventFinanceFee').readOnly&&d.getElementById('eventFinanceSaveFee').disabled&&d.getElementById('eventFinancePaid').textContent==='2 / 2';})()")
-        action("document.getElementById('adminFrame').contentDocument.getElementById('eventFinanceUnlock').click()",
-               "document.getElementById('adminFrame').contentDocument.getElementById('eventFinanceUnlockDialog').open")
-        action("(()=>{const d=document.getElementById('adminFrame').contentDocument;d.getElementById('eventFinancePassword').value='Wrong synthetic password';d.getElementById('eventFinanceUnlockForm').requestSubmit();})()",
-               "document.getElementById('adminFrame').contentDocument.getElementById('eventFinanceUnlockError').textContent.includes('Incorrect website')")
-        result['finance_wrong_password_denied']=window.evaluate_js("(()=>{const d=document.getElementById('adminFrame').contentDocument;return d.getElementById('eventFinanceFee').readOnly&&d.getElementById('eventFinancePassword').value==='';})()")
-        action("(()=>{const d=document.getElementById('adminFrame').contentDocument;d.getElementById('eventFinancePassword').value='SyntheticFinancePass!';d.getElementById('eventFinanceUnlockForm').requestSubmit();})()",
-               "!document.getElementById('adminFrame').contentDocument.getElementById('eventFinanceFee').readOnly")
-        result['finance_offline_password_unlock']=not window.evaluate_js("document.getElementById('adminFrame').contentDocument.getElementById('eventFinanceUnlockDialog').open") and len(manual_requests)==1
+        result['finance_tab_editable_without_password']=window.evaluate_js("(()=>{const d=document.getElementById('adminFrame').contentDocument;return !d.getElementById('eventFinancePanel').hidden&&d.querySelector('.event-roster-wrap').hidden&&d.querySelector('.event-bulk-print').hidden&&!d.getElementById('eventFinanceFee').readOnly&&!d.getElementById('eventFinanceUnlockDialog')&&d.getElementById('eventFinanceSaveFee').disabled&&d.getElementById('eventFinancePaid').textContent==='2 / 2';})()")
         action("(()=>{const d=document.getElementById('adminFrame').contentDocument,i=d.getElementById('eventFinanceFee');i.value='300.50';i.dispatchEvent(new Event('input'));d.getElementById('eventFinanceFeeForm').requestSubmit();})()",
                "document.getElementById('adminFrame').contentDocument.getElementById('eventFinanceRegistration').textContent.includes('601.00')")
         result['finance_registration_fee_and_area_totals']=window.evaluate_js("(()=>{const d=document.getElementById('adminFrame').contentDocument;return d.getElementById('eventFinanceFee').value==='300.50'&&d.getElementById('eventFinanceAreaRows').textContent.includes('601.00')&&d.getElementById('eventFinancePaidCount').textContent==='2';})()")
@@ -1706,9 +1696,6 @@ def desktop_smoke_test(host,report):
             window.native.Invoke(Action(lambda:tasks.append(window.native.webview.CoreWebView2.CapturePreviewAsync(CoreWebView2CapturePreviewImageFormat.Png,stream))))
             if not tasks[0].Wait(10000):raise RuntimeError('Finance preview capture timed out.')
             image=Path(host.capture);image.with_name(image.stem+'-finance'+image.suffix).write_bytes(bytes(stream.ToArray()));stream.Dispose()
-        action("document.getElementById('adminFrame').contentDocument.getElementById('eventFinanceLock').click()",
-               "document.getElementById('adminFrame').contentDocument.getElementById('eventFinanceFee').readOnly")
-        result['finance_lock_disables_editing']=window.evaluate_js("[...document.getElementById('adminFrame').contentDocument.querySelectorAll('#eventFinanceChurchRows input')].every(input=>input.readOnly)")
         action("document.querySelector('[data-page=updates]').click()","!document.getElementById('updatesPage').hidden")
         result['app_updates_manual_only']=not update_requests
         result['app_update_current_version']=window.evaluate_js("document.getElementById('appCurrentVersion').textContent==="+json.dumps(APP_VERSION))

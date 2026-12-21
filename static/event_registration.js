@@ -333,9 +333,9 @@
   const financePanel=$('eventFinancePanel');
   if(financePanel) {
     const status=$('eventFinanceStatus'),fee=$('eventFinanceFee'),churchRows=$('eventFinanceChurchRows');
-    const unlockDialog=$('eventFinanceUnlockDialog'),drafts=new Map();
+    const drafts=new Map();
     const currency=new Intl.NumberFormat('en-PH',{style:'currency',currency:'PHP'});
-    let model=null,feeDirty=false,feeRevision=0,busy=false,loading=false,generation=0,reload=false,lockTimer;
+    let model=null,feeDirty=false,feeRevision=0,busy=false,loading=false,generation=0,reload=false;
     const money=cents=>cents===null?'Not set':currency.format(cents/100);
     function cents(value,blankZero=false) {
       value=String(value).trim();
@@ -345,13 +345,11 @@
       return Number.isSafeInteger(amount) && amount<=99999999999?amount:null;
     }
     function controls() {
-      const unlocked=!!model?.unlocked;
-      fee.readOnly=!unlocked||busy;
-      churchRows.querySelectorAll('input').forEach(input=>input.readOnly=!unlocked||busy);
-      $('eventFinanceUnlock').hidden=unlocked;$('eventFinanceUnlock').disabled=busy||!model;
-      $('eventFinanceLock').hidden=!unlocked;$('eventFinanceLock').disabled=busy;
-      $('eventFinanceSaveFee').disabled=!unlocked||busy||!feeDirty||cents(fee.value)===null;
-      $('eventFinanceSaveChurches').disabled=!unlocked||busy||!drafts.size||[...drafts.values()].some(item=>item.invalid);
+      const editable=!!model && !busy;
+      fee.readOnly=!editable;
+      churchRows.querySelectorAll('input').forEach(input=>input.readOnly=!editable);
+      $('eventFinanceSaveFee').disabled=!editable||!feeDirty||cents(fee.value)===null;
+      $('eventFinanceSaveChurches').disabled=!editable||!drafts.size||[...drafts.values()].some(item=>item.invalid);
       $('eventFinanceSaveChurches').textContent='Save contributions'+(drafts.size?' ('+drafts.size+')':'');
       $('eventFinancePDF').setAttribute('aria-disabled',String(!model||feeDirty||!!drafts.size));
     }
@@ -400,8 +398,6 @@
         cell.append(input);tr.append(area,name,cell);churchRows.append(tr);
       }
       filterChurches();totals();
-      clearTimeout(lockTimer);
-      if(model.unlocked)lockTimer=setTimeout(()=>{model.unlocked=false;controls();status.textContent='Finance editing locked. Unlock again to save changes.';},Math.max(1,model.unlock_seconds||900)*1000);
     }
     refreshFinance=async()=>{
       if(busy||loading){reload=true;return;}
@@ -412,45 +408,24 @@
         const result=await response.json();
         if(expected!==generation){reload=true;return;}
         model=result;render();
-        if(!status.textContent || status.textContent==='Open Finance to load saved amounts.')status.textContent=model.unlocked?'Finance editing is unlocked.':'Finance editing is locked. Use the website event-admin password to change amounts.';
+        if(status.textContent==='Loading saved amounts…') status.textContent='';
       }catch(failure){status.textContent=failure.message;}
       finally {loading=false;if(reload&&!busy){reload=false;refreshFinance();}}
     };
     const data=values=>formData({event_key:model.event_key,...values});
-    function failed(failure) {status.textContent=failure.message;if(failure.code==='FINANCE_LOCKED'){model.unlocked=false;controls();}}
+    function failed(failure) {status.textContent=failure.message;}
     fee.addEventListener('input',()=>{if(!feeDirty)feeRevision=model.fee_revision;feeDirty=true;totals();});
     $('eventFinanceFeeForm').addEventListener('submit',async event=>{
-      event.preventDefault();if(busy||!model?.unlocked||!feeDirty)return;
+      event.preventDefault();if(busy||!model||!feeDirty)return;
       busy=true;generation++;controls();
       try {await post(financePanel.dataset.url+'/fee',data({amount:fee.value,revision:feeRevision}));feeDirty=false;status.textContent='Registration amount saved. Receipts recalculated for all paid delegates.';}
       catch(failure){failed(failure);}
       finally {busy=false;await refreshFinance();controls();}
     });
     $('eventFinanceSaveChurches').addEventListener('click',async()=>{
-      if(busy||!model?.unlocked||!drafts.size)return;
+      if(busy||!model||!drafts.size)return;
       busy=true;generation++;controls();
       try {const changes=[...drafts.values()].map(({key,amount,revision})=>({key,amount,revision}));await post(financePanel.dataset.url+'/contributions',data({changes:JSON.stringify(changes)}));drafts.clear();status.textContent='Church contributions saved.';}
-      catch(failure){failed(failure);}
-      finally {busy=false;await refreshFinance();controls();}
-    });
-    $('eventFinanceUnlock').addEventListener('click',()=>{
-      $('eventFinancePassword').value='';$('eventFinanceVerifyWebsite').checked=!model.password_verified;
-      error('eventFinanceUnlockError','');unlockDialog.showModal();$('eventFinancePassword').focus();
-    });
-    $('eventFinanceUnlockClose').addEventListener('click',()=>unlockDialog.close());
-    unlockDialog.addEventListener('close',()=>{$('eventFinancePassword').value='';});
-    $('eventFinanceUnlockForm').addEventListener('submit',async event=>{
-      event.preventDefault();if(busy)return;
-      busy=true;generation++;$('eventFinanceUnlockSubmit').disabled=true;controls();error('eventFinanceUnlockError','');
-      try {
-        await post(financePanel.dataset.url+'/unlock',data({password:$('eventFinancePassword').value,verify_website:$('eventFinanceVerifyWebsite').checked?'yes':'no'}));
-        unlockDialog.close();status.textContent='Finance editing unlocked for 15 minutes.';
-      }catch(failure){error('eventFinanceUnlockError',failure.message);if(failure.code==='VERIFY_WEBSITE')$('eventFinanceVerifyWebsite').checked=true;}
-      finally {$('eventFinancePassword').value='';busy=false;$('eventFinanceUnlockSubmit').disabled=false;await refreshFinance();controls();}
-    });
-    $('eventFinanceLock').addEventListener('click',async()=>{
-      if(busy)return;busy=true;generation++;controls();
-      try {await post(financePanel.dataset.url+'/lock',data({}));status.textContent='Finance editing locked.';}
       catch(failure){failed(failure);}
       finally {busy=false;await refreshFinance();controls();}
     });
@@ -1298,6 +1273,125 @@
         $('eventPrintStatus').textContent = value?'Physical ID printing confirmed.':'Physical printing confirmation cleared.';
       } catch (failure) { checkbox.checked = !value; $('eventPrintStatus').textContent = failure.message; }
       finally { checkbox.disabled = false; }
+    });
+  }
+
+  const scanner = $('eventReleaseScanner');
+  if (scanner) {
+    const video = $('eventScanCamera'), status = $('eventScanStatus');
+    const delegate = $('eventScanDelegate'), confirm = $('eventScanConfirm'), next = $('eventScanNext');
+    const canvas = document.createElement('canvas');
+    const context = canvas.getContext('2d', {willReadFrequently:true});
+    let stream, timer, generation = 0, ticket, saving = false;
+
+    function stopCamera() {
+      generation++;
+      clearTimeout(timer);
+      stream?.getTracks().forEach(track => track.stop());
+      stream = null;
+      video.srcObject = null;
+      video.hidden = true;
+    }
+
+    async function lookup(qr) {
+      stopCamera();
+      const current = generation;
+      status.textContent = 'Looking up the ID…';
+      try {
+        const result = await post(scanner.dataset.url, formData({qr}));
+        if (current !== generation) return;
+        ticket = result;
+        const person = result.delegate;
+        delegate.textContent = '#' + person.number + ' · ' + person.name + ' · Area ' + person.area + ' · ' + person.church;
+        delegate.hidden = false;
+        const ready = person.paid && person.physical_printed && !person.released;
+        status.textContent = person.released ? 'Already released.' : [
+          person.paid ? 'Payment confirmed.' : 'Payment pending.',
+          person.physical_printed ? 'Printing confirmed.' : 'Printing pending.',
+          ready ? 'Hand over this ID, then confirm below.' : ''
+        ].filter(Boolean).join(' ');
+        confirm.hidden = !ready;
+      } catch (failure) {
+        if (current === generation) status.textContent = failure.message;
+      } finally {
+        if (current === generation) next.hidden = false;
+      }
+    }
+
+    function scanFrame(current) {
+      if (current !== generation) return;
+      if (video.readyState >= 2 && video.videoWidth && video.videoHeight) {
+        const scale = Math.min(1, 720 / Math.max(video.videoWidth, video.videoHeight));
+        canvas.width = Math.round(video.videoWidth * scale);
+        canvas.height = Math.round(video.videoHeight * scale);
+        context.drawImage(video, 0, 0, canvas.width, canvas.height);
+        const frame = context.getImageData(0, 0, canvas.width, canvas.height);
+        const qr = window.jsQR(frame.data, frame.width, frame.height);
+        if (qr) { lookup(qr.data); return; }
+      }
+      timer = setTimeout(() => scanFrame(current), 140);
+    }
+
+    async function startCamera() {
+      stopCamera();
+      const current = generation;
+      ticket = null;
+      delegate.hidden = confirm.hidden = next.hidden = true;
+      next.textContent = 'Scan next ID';
+      status.textContent = 'Opening camera…';
+      try {
+        if (!navigator.mediaDevices?.getUserMedia || !window.jsQR || !context) {
+          throw new Error('Camera scanning is unavailable. Open the secure registration page or search by name.');
+        }
+        const camera = await navigator.mediaDevices.getUserMedia({video:{facingMode:{ideal:'environment'}},audio:false});
+        if (current !== generation) { camera.getTracks().forEach(track => track.stop()); return; }
+        stream = camera;
+        video.srcObject = camera;
+        video.hidden = false;
+        await video.play();
+        if (current !== generation) return;
+        status.textContent = 'Point the camera at the QR code on the physical ID.';
+        scanFrame(current);
+      } catch (failure) {
+        if (current !== generation) return;
+        stopCamera();
+        status.textContent = failure.name === 'NotAllowedError'
+          ? 'Allow camera access for this page, or close the scanner and search by name.'
+          : failure.message;
+        next.textContent = 'Retry camera';
+        next.hidden = false;
+      }
+    }
+
+    $('eventScanRelease').addEventListener('click', () => { scanner.showModal(); startCamera(); });
+    $('eventScanClose').addEventListener('click', () => { if (!saving) scanner.close(); });
+    scanner.addEventListener('cancel', event => { if (saving) event.preventDefault(); });
+    scanner.addEventListener('close', () => { stopCamera(); refreshProgress(); });
+    window.addEventListener('pagehide', stopCamera);
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden && scanner.open && (stream || next.hidden && !saving)) {
+        stopCamera();
+        status.textContent = 'Camera paused.';
+        next.textContent = 'Resume scanning';
+        next.hidden = false;
+      }
+    });
+    next.addEventListener('click', startCamera);
+    confirm.addEventListener('click', async () => {
+      if (!ticket || saving || confirm.hidden) return;
+      saving = confirm.disabled = next.disabled = $('eventScanClose').disabled = true;
+      const {delegate:person, status_url} = ticket;
+      try {
+        await post(status_url, formData({field:'released', value:1, confirm:'yes',
+          revision:person.revision, event_key:person.event_key}));
+        status.textContent = 'ID released.';
+      } catch (failure) {
+        status.textContent = failure.message + ' Scan the ID again to check its current status.';
+      } finally {
+        ticket = null;
+        confirm.hidden = true;
+        saving = confirm.disabled = next.disabled = $('eventScanClose').disabled = false;
+      }
     });
   }
 

@@ -1191,19 +1191,6 @@ def finance_event():
     return event
 
 
-def finance_password_cached(settings=None):
-    settings=settings or load_settings()
-    return bool(settings.get('website_admin_password_hash') and
-                settings.get('website_admin_password_origin')==settings.get('website_url','').rstrip('/'))
-
-
-def finance_unlocked(event):
-    settings=load_settings()
-    revision=hashlib.sha256(settings.get('website_admin_password_hash','').encode()).hexdigest()
-    return bool(finance_password_cached(settings) and session.get('finance_until',0)>time.time() and
-                session.get('finance_event')==event['key'] and session.get('finance_password_revision')==revision)
-
-
 def finance_money(value, blank_zero=False):
     value=str(value).strip()
     if not value and blank_zero:return 0
@@ -1252,9 +1239,7 @@ def finance_snapshot(event):
         fee_revision=saved['revision'] if saved else 0,areas=areas,churches=churches,
         registered=sum(area['registered'] for area in areas),paid=paid,
         registration_received_cents=registration,contributions_received_cents=contributions,
-        total_received_cents=registration+contributions if registration is not None else None,
-        password_verified=finance_password_cached(),unlocked=finance_unlocked(event),
-        unlock_seconds=max(0,int(session.get('finance_until',0)-time.time())))
+        total_received_cents=registration+contributions if registration is not None else None)
 
 
 @app.get('/event-registration/admin/finance')
@@ -1264,36 +1249,9 @@ def event_finance():
     finally:db.rollback()
 
 
-@app.post('/event-registration/admin/finance/unlock')
-def event_finance_unlock():
-    event=finance_event();event_limit('finance-unlock',5,900)
-    password=request.form.get('password','')
-    if not password or len(password)>256:raise ValueError('Enter the website event-admin password.')
-    if request.form.get('verify_website')=='yes':
-        # This explicit button action alone may contact the website. Enrolment
-        # verifies its current password without downloading or uploading records.
-        authorize_website(load_settings().get('website_url',''),password)
-    settings=load_settings()
-    if not finance_password_cached(settings):
-        return jsonify(ok=False,code='VERIFY_WEBSITE',error='Verify the website password once with an internet connection before offline finance editing.'),403
-    if not check_password_hash(settings['website_admin_password_hash'],password):
-        return jsonify(ok=False,error='Incorrect website event-admin password.'),403
-    session.update(finance_event=event['key'],finance_until=time.time()+900,
-        finance_password_revision=hashlib.sha256(settings['website_admin_password_hash'].encode()).hexdigest())
-    return jsonify(ok=True,unlocked=True)
-
-
-@app.post('/event-registration/admin/finance/lock')
-def event_finance_lock():
-    finance_event()
-    for field in ('finance_event','finance_until','finance_password_revision'):session.pop(field,None)
-    return jsonify(ok=True,unlocked=False)
-
-
 @app.post('/event-registration/admin/finance/fee')
 def event_finance_fee():
     event=finance_event()
-    if not finance_unlocked(event):return jsonify(ok=False,code='FINANCE_LOCKED',error='Unlock Finance with the website password before saving.'),403
     cents=finance_money(request.form.get('amount',''));revision=request.form.get('revision',type=int)
     db=get_db();db.execute('BEGIN IMMEDIATE')
     old=db.execute('SELECT revision FROM offline_event_finance WHERE event_key=?',(event['key'],)).fetchone()
@@ -1308,7 +1266,6 @@ def event_finance_fee():
 @app.post('/event-registration/admin/finance/contributions')
 def event_finance_contributions():
     event=finance_event()
-    if not finance_unlocked(event):return jsonify(ok=False,code='FINANCE_LOCKED',error='Unlock Finance with the website password before saving.'),403
     try:changes=json.loads(request.form.get('changes',''))
     except (ValueError,TypeError):raise ValueError('Send the edited church contributions.') from None
     if not isinstance(changes,list) or not 1<=len(changes)<=2000:raise ValueError('Select between 1 and 2000 church amounts to save.')
@@ -1383,6 +1340,12 @@ def event_status(key):
     if not attendee['complete']:
         abort(400)
     value = int(request.form['value'])
+    if field == 'released' and value and request.form.get('event_key'):
+        active = event_current()
+        if not active or active['key'] != request.form['event_key'] or active['id'] != attendee['event_id']:
+            return jsonify(ok=False, error='The active event changed. Scan the ID again.'), 409
+    if field == 'released' and value and attendee['released']:
+        return jsonify(ok=False, error='This ID has already been released.'), 409
     if attendee[field] and not value and request.form.get('confirm')!='yes':
         return jsonify(ok=False,error='Confirm before changing this status back.'),400
     if field=='released' and value and not (attendee['paid'] and attendee['physical_printed']):
@@ -1583,6 +1546,25 @@ def event_print(key):
     return render_template('event_registration.html',view='print',attendee=attendee,event=event,
                            admin=True,developer=False,csrf=event_csrf(),tab='admin')
 
+
+
+@app.post('/event-registration/admin/release/scan')
+def event_release_scan():
+    event_guard(admin=True)
+    value = request.form.get('qr', '').strip()
+    prefix = CCM_BASE_URL.rsplit('/ccm', 1)[0] + '/event-registration/ticket/'
+    match = re.fullmatch(re.escape(prefix) + r'([a-f0-9]{32})', value)
+    if not match:
+        return jsonify(ok=False, error='Scan the QR code printed on an event ID.'), 400
+    person = get_db().execute("""
+        SELECT a.key,a.number,a.name,a.area,a.church,a.paid,a.physical_printed,
+               a.released,a.revision,e.key AS event_key
+        FROM event_attendees a JOIN registration_events e ON e.id=a.event_id
+        WHERE a.key=? AND a.complete=1 AND a.deleted_at='' AND e.active=1 AND e.deleted_at=''
+    """, (match[1],)).fetchone()
+    if not person:
+        return jsonify(ok=False, error='This ID was not found in the active event.'), 404
+    return jsonify(ok=True, delegate=dict(person), status_url=url_for('event_status', key=person['key']))
 
 
 @app.get('/event-registration/release/<key>')
@@ -1829,9 +1811,7 @@ def authorize_website(address,password):
     token=result.get('access_token','')
     if not isinstance(token,str) or not re.fullmatch(r'[a-f0-9]{64}',token):
         raise ValueError('The website did not return valid laptop authorization.')
-    settings.update(website_url=address,website_token=token,
-                    website_admin_password_hash=generate_password_hash(password),
-                    website_admin_password_origin=address)
+    settings.update(website_url=address,website_token=token)
     save_settings(settings)
     audit('website_authorized');get_db().commit()
 

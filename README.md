@@ -161,6 +161,12 @@ substitute for properly trusting the certificate.
 Admins on laptop and phones use the existing **All actions / Payment only /
 Print only / Release only** selector. Each specific action shows only delegates
 still needing that step (unpaid, physical print unconfirmed, or unreleased).
+On a connected phone, choose **Release only → Scan ID QR**. Confirm the displayed
+delegate and hand over the ID before tapping **Confirm ID handed over**. The
+scanner reads existing printed IDs and checks the active event, payment, physical
+printing and release status on the laptop. Manual search is available if the
+camera is unavailable. Scanning uses the local connection without internet.
+
 Online exchange and recovery controls are
 restricted to the laptop's loopback connection. Six phones fit within the
 previously tested eight-client hotspot limit; check the actual available limit.
@@ -207,13 +213,9 @@ updates immediately. Use **Save contributions** to update saved receipts. Both
 registration and contribution amounts are stored per event on this laptop and are
 included in database backups; website transfers do not exchange these amounts.
 
-Use **Unlock editing** with the website event-admin password. On an older laptop,
-verify it once using the explicit **Verify with website now** option and an internet
-connection. Later unlocking works offline with the locally verified password; no
-password is included in source or installers. Editing locks after 15 minutes or
-when you choose Lock editing. All changes require valid admin access and reject
-concurrent overwrites. **Download PDF** exports the saved area/church breakdowns
-and totals; save any edited inputs before exporting.
+Open Finance in the unlocked laptop Admin workspace to edit amounts offline.
+Changes reject concurrent overwrites. **Download PDF** exports the saved area
+and church breakdowns and totals. Save edited inputs before exporting.
 
 Check the IDs that physically printed in each job and choose **Mark selected as printed**.
 Confirmed IDs disappear immediately from Print jobs; a batch and its printer

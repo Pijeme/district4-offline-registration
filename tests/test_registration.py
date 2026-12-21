@@ -249,29 +249,46 @@ class RegistrationTests(RegistrationFixture):
         self.assertFalse(pending.exists())
 
 
+class ReleaseScannerTests(RegistrationFixture):
+    def test_scan_is_local_and_release_requires_confirmation(self):
+        person = self.create_person(paid=1, physical_printed=1)
+        lookup = '/event-registration/admin/release/scan'
+        prefix = core.CCM_BASE_URL.rsplit('/ccm', 1)[0] + '/event-registration/ticket/'
+        qr = prefix + person['key']
+        self.assertEqual(self.client.post(lookup, data={'qr': qr}).status_code, 403)
+        headers = self.csrf(admin=True)
+        self.assertEqual(self.client.post(lookup, data={'qr': qr}).status_code, 400)
+        self.assertEqual(self.client.post(lookup, headers=headers, data={'qr': 'https://example.com/'+person['key']}).status_code, 400)
+        self.assertEqual(self.client.post(lookup, headers=headers, data={'qr': prefix+'f'*32}).status_code, 404)
+        with patch('app.website_request', side_effect=AssertionError('Scanner must work offline')):
+            result = self.client.post(lookup, headers=headers, data={'qr': qr})
+        self.assertEqual(result.status_code, 200)
+        self.assertEqual(result.json['delegate']['name'], person['name'])
+        self.assertFalse(self.db_person(person['key'])['released'])
+        data = dict(field='released', value=1, event_key=EVENT, revision=result.json['delegate']['revision'])
+        status_url = result.json['status_url']
+        self.assertEqual(self.client.post(status_url, headers=headers, data=data).status_code, 400)
+        data.update(confirm='yes', event_key='f'*32)
+        self.assertEqual(self.client.post(status_url, headers=headers, data=data).status_code, 409)
+        data['event_key'] = EVENT
+        released = self.client.post(status_url, headers=headers, data=data)
+        self.assertEqual(released.status_code, 200)
+        data['revision'] = released.json['revision']
+        self.assertEqual(self.client.post(status_url, headers=headers, data=data).status_code, 409)
+        self.assertEqual(self.client.post(lookup, headers=headers, data={'qr': qr}).json['delegate']['released'], 1)
+
+
 class FinanceTests(RegistrationFixture):
-    password='SyntheticFinancePass!'
     base='/event-registration/admin/finance'
 
     def setUp(self):
         super().setUp()
         self.headers=self.csrf(admin=True)
-        settings=core.load_settings()
-        settings.update(website_admin_password_hash=core.generate_password_hash(self.password),
-                        website_admin_password_origin=settings['website_url'])
-        core.save_settings(settings)
 
     def summary(self):
         response=self.client.get(self.base)
         self.assertEqual(response.status_code,200,response.data)
         return response.json
-
-    def unlock(self,client=None):
-        client=client or self.client
-        headers=self.csrf(client,admin=True)
-        response=client.post(self.base+'/unlock',headers=headers,data=dict(event_key=EVENT,password=self.password))
-        self.assertEqual(response.status_code,200,response.data)
-        return client,headers
 
     def fee(self,amount='250.50',revision=0):
         return self.client.post(self.base+'/fee',headers=self.headers,data=dict(event_key=EVENT,amount=amount,revision=revision))
@@ -287,47 +304,25 @@ class FinanceTests(RegistrationFixture):
         self.create_person(paid=1,deleted_at=core.utc_now_iso(),area='4')
         before=self.db_person(paid['key'])
         with patch('app.website_request',side_effect=AssertionError('No automatic online request')):
-            self.unlock();self.assertEqual(self.fee().status_code,200)
+            self.assertEqual(self.fee().status_code,200)
             data=self.summary()
         self.assertEqual((data['registered'],data['paid'],data['registration_received_cents']),(3,2,50100))
         self.assertEqual([(row['area'],row['paid'],row['received_cents']) for row in data['areas']],[('1',1,25050),('2',1,25050)])
         self.assertEqual(self.db_person(paid['key']),before)
-        self.assertNotIn(self.password,json.dumps(data))
         self.assertNotIn('website_admin_password_hash',json.dumps(data))
 
-    def test_money_requires_password_csrf_admin_and_laptop_and_relocks(self):
-        self.assertEqual(core.app.test_client().get(self.base).status_code,403)
-        self.assertEqual(self.client.get(self.base,environ_overrides={'REMOTE_ADDR':'192.168.1.10'}).status_code,403)
-        self.assertEqual(self.fee().status_code,403)
-        wrong=self.client.post(self.base+'/unlock',headers=self.headers,data=dict(event_key=EVENT,password='Wrong synthetic password'))
-        self.assertEqual(wrong.status_code,403)
-        self.assertEqual(self.client.post(self.base+'/unlock',data=dict(event_key=EVENT,password=self.password)).status_code,400)
-        self.unlock();self.assertEqual(self.fee().status_code,200)
-        self.assertEqual(self.client.post(self.base+'/lock',headers=self.headers,data=dict(event_key=EVENT)).status_code,200)
-        self.assertEqual(self.fee('300',1).status_code,403)
-        self.unlock()
-        with self.client.session_transaction() as state:state['finance_until']=0
-        self.assertEqual(self.fee('300',1).status_code,403)
-        self.assertEqual(self.fee('300',1).json['code'],'FINANCE_LOCKED')
-
-    def test_first_password_verification_is_explicit_and_cached_only_as_hash(self):
-        settings=core.load_settings();settings.pop('website_admin_password_hash');core.save_settings(settings)
-        with patch('app.website_request') as network:
-            response=self.client.post(self.base+'/unlock',headers=self.headers,data=dict(event_key=EVENT,password=self.password))
-            self.assertEqual(response.status_code,403);network.assert_not_called()
-            network.return_value=Mock(ok=True,json=Mock(return_value=dict(ok=True,access_token='b'*64)))
-            response=self.client.post(self.base+'/unlock',headers=self.headers,data=dict(event_key=EVENT,password=self.password,verify_website='yes'))
-            self.assertEqual(response.status_code,200,response.data)
-            self.assertEqual(network.call_count,1)
-            self.assertEqual(network.call_args.args,('POST','/enroll'))
-        settings=core.load_settings()
-        self.assertNotEqual(settings['website_admin_password_hash'],self.password)
-        self.assertTrue(core.check_password_hash(settings['website_admin_password_hash'],self.password))
-        self.assertNotIn(self.password,(self.root/'settings.json').read_text())
-        self.assertEqual(self.fee().status_code,200)
+    def test_money_requires_csrf_admin_and_laptop(self):
+        anonymous = core.app.test_client()
+        self.assertEqual(anonymous.get(self.base).status_code, 403)
+        self.assertEqual(anonymous.post(self.base+'/fee').status_code, 403)
+        remote = {'REMOTE_ADDR': '192.168.1.10'}
+        self.assertEqual(self.client.get(self.base, environ_overrides=remote).status_code, 403)
+        data = dict(event_key=EVENT, amount='250', revision=0)
+        self.assertEqual(self.client.post(self.base+'/fee', headers=self.headers, data=data, environ_overrides=remote).status_code, 403)
+        self.assertEqual(self.client.post(self.base+'/fee', data=data).status_code, 400)
+        self.assertEqual(self.fee().status_code, 200)
 
     def test_amount_validation_revisions_and_event_scope(self):
-        self.unlock()
         for amount in ['-1','1.001','NaN','Infinity','1e3','9999999999','']:
             self.assertEqual(self.fee(amount).status_code,400,amount)
         self.assertEqual(self.fee('0').status_code,200)
@@ -342,7 +337,7 @@ class FinanceTests(RegistrationFixture):
         with core.app.app_context():
             core.get_db().execute("INSERT INTO sheet_accounts_cache VALUES (2,'Other pastor','1','Test Church','Other address','Pastor')")
             core.get_db().commit()
-        self.unlock();data=self.summary()
+        data=self.summary()
         self.assertEqual(len(data['churches']),2)
         changes=[dict(key=row['key'],amount=amount,revision=0) for row,amount in zip(data['churches'],['125.25','20.50'])]
         self.assertEqual(self.contributions(changes).status_code,200)
@@ -356,7 +351,7 @@ class FinanceTests(RegistrationFixture):
         self.assertEqual(len(self.summary()['churches']),2)
 
     def test_contribution_batch_conflict_or_invalid_amount_changes_nothing(self):
-        self.create_person(church='Another church',area='2');self.unlock()
+        self.create_person(church='Another church',area='2')
         one,two=self.summary()['churches']
         self.assertEqual(self.contributions([dict(key=one['key'],amount='50',revision=0)]).status_code,200)
         changes=[dict(key=two['key'],amount='200',revision=0),dict(key=one['key'],amount='70',revision=0)]
@@ -368,7 +363,8 @@ class FinanceTests(RegistrationFixture):
         self.assertEqual(self.contributions([dict(key='f'*64,amount='100',revision=0)]).status_code,400)
 
     def test_concurrent_fee_edits_never_overwrite_each_other(self):
-        clients=[self.unlock(core.app.test_client()) for _ in range(2)]
+        clients=[core.app.test_client() for _ in range(2)]
+        clients=[(client,self.csrf(client,admin=True)) for client in clients]
         def save(pair):
             client,headers=pair
             return client.post(self.base+'/fee',headers=headers,data=dict(event_key=EVENT,amount='125',revision=0)).status_code
@@ -377,7 +373,7 @@ class FinanceTests(RegistrationFixture):
         self.assertEqual(self.summary()['fee_revision'],1)
 
     def test_pdf_uses_saved_finances_and_backup_preserves_them(self):
-        self.create_person(paid=1);self.unlock();self.assertEqual(self.fee('250.25').status_code,200)
+        self.create_person(paid=1);self.assertEqual(self.fee('250.25').status_code,200)
         church=self.summary()['churches'][0]
         self.assertEqual(self.contributions([dict(key=church['key'],amount='100.50',revision=0)]).status_code,200)
         with patch('reportlab.rl_config.pageCompression',0):report=self.client.get(self.base+'/report.pdf')
