@@ -53,6 +53,17 @@ body.event-page .app-main{max-width:1480px;width:100%}.event-shell{--event-navy:
 .event-finance-section h3{margin:0 0 14px;color:var(--event-navy)}
 .event-finance-section form.event-actions{align-items:flex-end;margin-bottom:12px}
 .event-finance-section form label{max-width:320px;flex:1}
+.event-finance-tabs{display:flex;gap:6px;flex-wrap:wrap;padding:6px;background:#edf2f8;border-radius:12px}
+.event-finance-tabs button{flex:1;min-width:145px;border:0;border-radius:8px;padding:13px 16px;background:transparent;color:var(--event-navy);font:600 14px 'Event Grotesk',system-ui,sans-serif;cursor:pointer}
+.event-finance-tabs button[aria-selected=true]{background:var(--event-navy);color:white;box-shadow:0 2px 6px #09234e20}
+.event-finance-tabs button:focus-visible{outline:3px solid var(--event-gold);outline-offset:2px}
+.event-finance-section form label{min-width:180px}
+.event-finance-section [data-finance-entry-status]{flex-basis:100%;margin:0}
+.event-finance-section td .event-btn{padding:7px 12px;margin:3px;min-height:36px;font-size:12px}
+.event-finance-add{margin-top:20px;padding:16px;background:#f6f8fc;border:1px solid #dce3ec;border-radius:10px}
+.event-finance-add summary{cursor:pointer;font-weight:650;color:var(--event-navy)}
+.event-finance-add[open] summary{margin-bottom:16px}
+.event-finance-shortfall{color:#a2263c}
 .event-finance-churches input{min-width:150px;max-width:240px}
 .event-finance-panel input[readonly]{background:#f0f3f8;color:#65738a}
 .event-finance-panel tfoot{font-weight:700;background:#edf2f8}

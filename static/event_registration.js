@@ -339,6 +339,34 @@
   if(financePanel) {
     const status=$('eventFinanceStatus'),fee=$('eventFinanceFee'),churchRows=$('eventFinanceChurchRows');
     const unlockDialog=$('eventFinanceUnlockDialog'),drafts=new Map();
+    const newChurchForm=$('eventFinanceNewChurchForm');
+    const entryForms=[...financePanel.querySelectorAll('[data-finance-entry-form]')];
+    const entryStates=new Map(entryForms.map(form=>[form,{key:null,revision:0}]));
+    const today=()=>new Date(Date.now()+8*60*60*1000).toISOString().slice(0,10);
+    const formDirty=()=>newChurchForm.dataset.dirty==='true'||entryForms.some(form=>form.dataset.dirty==='true');
+    const unsaved=()=>feeDirty||drafts.size||formDirty();
+    function resetEntry(form) {
+      form.reset();form.elements.entry_date.value=today();form.dataset.dirty='false';
+      entryStates.set(form,{key:null,revision:0});
+      form.querySelector('[data-finance-cancel]').hidden=true;
+      form.querySelector('[data-finance-entry-status]').textContent='';
+    }
+    entryForms.forEach(resetEntry);
+    const financeTabs=[...financePanel.querySelectorAll('[data-finance-tab]')];
+    function selectFinanceTab(tab) {
+      financeTabs.forEach(button=>{const active=button===tab;button.setAttribute('aria-selected',String(active));button.tabIndex=active?0:-1;});
+      financePanel.querySelectorAll('[data-finance-section]').forEach(section=>section.hidden=section.dataset.financeSection!==tab.dataset.financeTab);
+    }
+    financeTabs.forEach((tab,index)=>{
+      tab.addEventListener('click',()=>selectFinanceTab(tab));
+      tab.addEventListener('keydown',event=>{
+        let next;
+        if(event.key==='ArrowRight')next=(index+1)%financeTabs.length;
+        if(event.key==='ArrowLeft')next=(index+financeTabs.length-1)%financeTabs.length;
+        if(event.key==='Home')next=0;if(event.key==='End')next=financeTabs.length-1;
+        if(next!==undefined){event.preventDefault();selectFinanceTab(financeTabs[next]);financeTabs[next].focus();}
+      });
+    });
     const currency=new Intl.NumberFormat('en-PH',{style:'currency',currency:'PHP'});
     let model=null,feeDirty=false,feeRevision=0,busy=false,loading=false,generation=0,reload=false,lockTimer;
     const money=cents=>cents===null?'Not set':currency.format(cents/100);
@@ -358,7 +386,11 @@
       $('eventFinanceSaveFee').disabled=!unlocked||busy||!feeDirty||cents(fee.value)===null;
       $('eventFinanceSaveChurches').disabled=!model||busy||!drafts.size||[...drafts.values()].some(item=>item.invalid);
       $('eventFinanceSaveChurches').textContent='Save contributions'+(drafts.size?' ('+drafts.size+')':'');
-      $('eventFinancePDF').setAttribute('aria-disabled',String(!model||feeDirty||!!drafts.size));
+      $('eventFinancePDF').setAttribute('aria-disabled',String(!model||busy||!!unsaved()));
+      [newChurchForm,...entryForms].forEach(form=>{
+        form.querySelectorAll('input,button').forEach(input=>input.disabled=busy||!model);
+      });
+      financePanel.querySelectorAll('[data-entry-action]').forEach(button=>button.disabled=busy||!model);
     }
     function totals() {
       if(!model)return;
@@ -379,6 +411,10 @@
       $('eventFinanceRegistration').textContent=money(model.registration_received_cents);
       $('eventFinanceContributions').textContent=money(model.contributions_received_cents);
       $('eventFinanceTotal').textContent=money(model.total_received_cents);
+      $('eventFinanceOther').textContent=money(model.other_received_cents);
+      $('eventFinanceExpenses').textContent=money(model.expenses_cents);
+      $('eventFinanceBalance').textContent=money(model.balance_cents);
+      $('eventFinanceBalance').classList.toggle('event-finance-shortfall',model.balance_cents!==null&&model.balance_cents<0);
       $('eventFinanceRegisteredCount').textContent=model.registered;$('eventFinancePaidCount').textContent=model.paid;
       $('eventFinanceRegistrationTotal').textContent=money(model.registration_received_cents);
       if(!feeDirty){fee.value=model.fee_cents===null?'':(model.fee_cents/100).toFixed(2);feeRevision=model.fee_revision;}
@@ -404,7 +440,7 @@
         });
         cell.append(input);tr.append(area,name,cell);churchRows.append(tr);
       }
-      filterChurches();totals();
+      renderEntries();filterChurches();totals();
       clearTimeout(lockTimer);
       if(model.unlocked)lockTimer=setTimeout(()=>{model.unlocked=false;controls();status.textContent='Registration amount locked. Church contributions are still editable.';},Math.max(1,model.unlock_seconds||900)*1000);
     }
@@ -416,6 +452,10 @@
         if(!response.ok)throw new Error('Finance could not load. Unlock Admin and try Refresh.');
         const result=await response.json();
         if(expected!==generation){reload=true;return;}
+        if(model&&model.event_key!==result.event_key){
+          feeDirty=false;drafts.clear();newChurchForm.reset();newChurchForm.dataset.dirty='false';entryForms.forEach(resetEntry);
+          status.textContent='The active event changed. Finance now shows the new event; previous unsaved inputs were cleared.';
+        }
         model=result;render();
         if(!status.textContent || status.textContent==='Open Finance to load saved amounts.')status.textContent=model.unlocked?'Church contributions and registration amount are ready to edit.':'Church contributions are ready to edit. Unlock registration amount only if you need to change the per-delegate fee.';
       }catch(failure){status.textContent=failure.message;}
@@ -423,6 +463,81 @@
     };
     const data=values=>formData({event_key:model.event_key,...values});
     function failed(failure) {status.textContent=failure.message;if(failure.code==='FINANCE_LOCKED'){model.unlocked=false;controls();}}
+    function renderEntries() {
+      for(const kind of ['expense','other']) {
+        const body=financePanel.querySelector('[data-finance-entry-rows="'+kind+'"]');body.replaceChildren();
+        const entries=model.entries.filter(entry=>entry.kind===kind);
+        for(const entry of entries) {
+          const tr=document.createElement('tr');
+          for(const value of [entry.entry_date,entry.label,entry.person,money(entry.amount_cents)]) {
+            const td=document.createElement('td');td.textContent=value;tr.append(td);
+          }
+          const actions=document.createElement('td');
+          for(const action of ['Edit','Void']) {
+            const button=document.createElement('button');button.type='button';button.className='event-btn '+(action==='Void'?'danger':'secondary');
+            button.textContent=action;button.dataset.entryAction=action;
+            button.setAttribute('aria-label',action+' '+entry.label+' dated '+entry.entry_date);
+            button.addEventListener('click',async()=>{
+              if(busy)return;
+              const form=entryForms.find(form=>form.dataset.financeEntryForm===kind);
+              if(action==='Edit') {
+                if(form.dataset.dirty==='true'&&!await confirmStatus('Discard the unfinished transaction and edit this entry?',{title:'Edit transaction',button:'Discard and edit'}))return;
+                if(busy)return;
+                entryStates.set(form,{key:entry.key,revision:entry.revision});
+                for(const field of ['entry_date','label','person'])form.elements[field].value=entry[field];
+                form.elements.amount.value=(entry.amount_cents/100).toFixed(2);form.dataset.dirty='true';
+                form.querySelector('[data-finance-cancel]').hidden=false;
+                form.querySelector('[data-finance-entry-status]').textContent='Editing saved entry. Save to apply changes.';
+                form.elements.label.focus();controls();
+              }else{
+                if(!await confirmStatus('Void '+entry.label+' ('+money(entry.amount_cents)+')? It will be excluded from totals and reports.',{title:'Void transaction',button:'Void entry',danger:true}))return;
+                if(busy)return;busy=true;generation++;controls();
+                try {
+                  await post(financePanel.dataset.url+'/entries/'+entry.key,data({action:'void',revision:entry.revision}));
+                  if(entryStates.get(form).key===entry.key)resetEntry(form);
+                  status.textContent='Entry voided. Totals and report updated.';
+                }catch(failure){failed(failure);}
+                finally {busy=false;await refreshFinance();controls();}
+              }
+            });actions.append(button);
+          }
+          tr.append(actions);body.append(tr);
+        }
+        if(!entries.length){const tr=document.createElement('tr'),td=document.createElement('td');td.colSpan=5;td.textContent='No '+(kind==='expense'?'expenses':'other receipts')+' recorded.';tr.append(td);body.append(tr);}
+        financePanel.querySelector('[data-finance-entry-total="'+kind+'"]').textContent=money(kind==='expense'?model.expenses_cents:model.other_received_cents);
+      }
+    }
+    newChurchForm.addEventListener('input',()=>{newChurchForm.dataset.dirty=String([...newChurchForm.querySelectorAll('input')].some(input=>input.value!==''));controls();});
+    newChurchForm.addEventListener('submit',async event=>{
+      event.preventDefault();if(busy||!model)return;busy=true;generation++;controls();
+      try {
+        const values={};for(const input of newChurchForm.querySelectorAll('input'))values[input.name]=input.value;
+        await post(financePanel.dataset.url+'/churches',data(values));
+        newChurchForm.reset();newChurchForm.dataset.dirty='false';$('eventFinanceChurchSearch').value='';
+        status.textContent='New church and contribution saved.';
+      }catch(failure){failed(failure);}
+      finally {busy=false;await refreshFinance();controls();}
+    });
+    entryForms.forEach(form=>{
+      form.addEventListener('input',()=>{form.dataset.dirty='true';controls();});
+      form.querySelector('[data-finance-cancel]').addEventListener('click',async()=>{
+        if(busy)return;
+        if(form.dataset.dirty==='true'&&!await confirmStatus('Discard the changes to this transaction?',{title:'Cancel edit',button:'Discard changes'}))return;
+        resetEntry(form);controls();
+      });
+      form.addEventListener('submit',async event=>{
+        event.preventDefault();if(busy||!model)return;
+        const state=entryStates.get(form);state.key=state.key||crypto.randomUUID().replaceAll('-','');
+        const values={kind:form.dataset.financeEntryForm,revision:state.revision};
+        for(const input of form.querySelectorAll('input'))values[input.name]=input.value;
+        busy=true;generation++;controls();
+        try {
+          await post(financePanel.dataset.url+'/entries/'+state.key,data(values));resetEntry(form);
+          status.textContent='Transaction saved. Totals and report updated.';
+        }catch(failure){failed(failure);form.querySelector('[data-finance-entry-status]').textContent=failure.message;}
+        finally {busy=false;await refreshFinance();controls();}
+      });
+    });
     fee.addEventListener('input',()=>{if(!feeDirty)feeRevision=model.fee_revision;feeDirty=true;totals();});
     $('eventFinanceFeeForm').addEventListener('submit',async event=>{
       event.preventDefault();if(busy||!model?.unlocked||!feeDirty)return;
@@ -461,12 +576,13 @@
     });
     $('eventFinanceRefresh').addEventListener('click',async()=>{
       if(busy)return;
-      if((feeDirty||drafts.size) && !await confirmStatus('Discard unsaved Finance inputs and load the saved amounts?',{title:'Refresh Finance',button:'Discard and refresh'}))return;
-      feeDirty=false;drafts.clear();status.textContent='Finance refreshed.';await refreshFinance();
+      if(unsaved() && !await confirmStatus('Discard unsaved Finance inputs and load the saved amounts?',{title:'Refresh Finance',button:'Discard and refresh'}))return;
+      feeDirty=false;drafts.clear();newChurchForm.reset();newChurchForm.dataset.dirty='false';entryForms.forEach(resetEntry);
+      status.textContent='Finance refreshed.';await refreshFinance();
     });
     $('eventFinanceChurchSearch').addEventListener('input',filterChurches);
     $('eventFinancePDF').addEventListener('click',event=>{
-      if(!model||feeDirty||drafts.size){event.preventDefault();status.textContent='Save your registration amount and church contributions before downloading the PDF.';}
+      if(!model||busy||unsaved()){event.preventDefault();status.textContent='Save or discard all unfinished Finance inputs before downloading the report.';}
     });
     controls();
     window.addEventListener('pagehide',()=>clearTimeout(lockTimer));

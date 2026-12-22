@@ -220,6 +220,14 @@ def initialize_storage():
                 church TEXT NOT NULL, amount_cents INTEGER NOT NULL CHECK(amount_cents>=0),
                 revision INTEGER NOT NULL DEFAULT 1, updated_at TEXT NOT NULL,
                 PRIMARY KEY(event_key,church_key));
+            CREATE TABLE IF NOT EXISTS offline_finance_entries (
+                key TEXT PRIMARY KEY, event_key TEXT NOT NULL,
+                kind TEXT NOT NULL CHECK(kind IN ('expense','other')),
+                entry_date TEXT NOT NULL, label TEXT NOT NULL, person TEXT NOT NULL,
+                amount_cents INTEGER NOT NULL CHECK(amount_cents>0),
+                revision INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL, voided_at TEXT NOT NULL DEFAULT '');
+            CREATE INDEX IF NOT EXISTS offline_finance_entries_event ON offline_finance_entries(event_key,kind);
         ''')
 
         db.commit()
@@ -1221,13 +1229,17 @@ def finance_money(value, blank_zero=False):
     return cents
 
 
+def finance_church_key(area,church):
+    return hashlib.sha256(exchange.canonical([area.casefold(),church.casefold()]).encode()).hexdigest()
+
+
 def finance_churches(event):
     """Church identity survives pastor changes and duplicate directory entries."""
     db=get_db();churches={}
     def add(area,church):
         area,church=' '.join((area or '').split()),' '.join((church or '').split())
         if not church or church.casefold()=='area overseer':return
-        key=hashlib.sha256(exchange.canonical([area.casefold(),church.casefold()]).encode()).hexdigest()
+        key=finance_church_key(area,church)
         churches.setdefault(key,dict(key=key,area=area,church=church,amount_cents=0,revision=0))
     for row in db.execute("SELECT age,sex FROM sheet_accounts_cache WHERE LOWER(TRIM(position))='pastor'"):
         add(row['age'],row['sex'])
@@ -1254,11 +1266,17 @@ def finance_snapshot(event):
     churches=finance_churches(event)
     contributions=sum(church['amount_cents'] for church in churches)
     registration=paid*fee if fee is not None else None
+    entries=[dict(row) for row in db.execute('''SELECT key,kind,entry_date,label,person,amount_cents,revision
+        FROM offline_finance_entries WHERE event_key=? AND voided_at='' ORDER BY entry_date,created_at,key''',(event['key'],))]
+    expenses=sum(row['amount_cents'] for row in entries if row['kind']=='expense')
+    other=sum(row['amount_cents'] for row in entries if row['kind']=='other')
+    total=registration+contributions+other if registration is not None else None
     return dict(ok=True,event_key=event['key'],event_name=event['name'],currency='PHP',fee_cents=fee,
         fee_revision=saved['revision'] if saved else 0,areas=areas,churches=churches,
         registered=sum(area['registered'] for area in areas),paid=paid,
         registration_received_cents=registration,contributions_received_cents=contributions,
-        total_received_cents=registration+contributions if registration is not None else None,
+        entries=entries,other_received_cents=other,expenses_cents=expenses,
+        total_received_cents=total,balance_cents=total-expenses if total is not None else None,
         password_verified=finance_password_cached(),unlocked=finance_unlocked(event),
         unlock_seconds=max(0,int(session.get('finance_until',0)-time.time())))
 
@@ -1336,42 +1354,164 @@ def event_finance_contributions():
     return jsonify(ok=True,saved=len(prepared))
 
 
+def finance_text(field,title,maximum,required=True):
+    value=' '.join(request.form.get(field,'').split())
+    if (required and not value) or len(value)>maximum or any(ord(char)<32 for char in value):
+        raise ValueError('Enter '+title+' (up to '+str(maximum)+' characters).')
+    return value
+
+
+@app.post('/event-registration/admin/finance/churches')
+def event_finance_new_church():
+    event=finance_event()
+    area=finance_text('area','the area',80,required=False)
+    church=finance_text('church','the church name',200)
+    if church.casefold()=='area overseer':raise ValueError('Enter a church name, rather than Area Overseer.')
+    cents=finance_money(request.form.get('amount',''))
+    key=finance_church_key(area,church)
+    db=get_db();db.execute('BEGIN IMMEDIATE')
+    if key in {row['key'] for row in finance_churches(event)}:
+        db.rollback();return jsonify(ok=False,error='This church already exists in that area. Refresh Finance and edit its contribution in the list.'),409
+    db.execute('INSERT INTO offline_church_contributions VALUES (?,?,?,?,?,1,?)',
+        (event['key'],key,area,church,cents,utc_now_iso()))
+    audit('finance_church_added',detail=json.dumps(dict(event=event['key'],church=church,area=area,amount_cents=cents)))
+    db.commit()
+    return jsonify(ok=True,key=key),201
+
+
+@app.post('/event-registration/admin/finance/entries/<key>')
+def event_finance_entry(key):
+    event=finance_event()
+    if not re.fullmatch(r'[0-9a-f]{32}',key):raise ValueError('Invalid finance entry identifier.')
+    action=request.form.get('action','save')
+    if action not in ('save','void'):raise ValueError('Choose Save or Void.')
+    revision=request.form.get('revision',type=int)
+    db=get_db();db.execute('BEGIN IMMEDIATE')
+    old=db.execute('SELECT * FROM offline_finance_entries WHERE key=?',(key,)).fetchone()
+    if (old and (old['event_key']!=event['key'] or old['voided_at'] or revision!=old['revision'])) or (not old and revision!=0):
+        db.rollback();return jsonify(ok=False,error='This entry changed or was already saved in another window. Refresh Finance before trying again.'),409
+    now=utc_now_iso()
+    if action=='void':
+        if not old:raise ValueError('Only a saved entry can be voided.')
+        db.execute('UPDATE offline_finance_entries SET voided_at=?,updated_at=?,revision=revision+1 WHERE key=?',(now,now,key))
+        detail=dict(old)
+    else:
+        kind=request.form.get('kind','')
+        if kind not in ('expense','other') or (old and kind!=old['kind']):raise ValueError('Choose Expenses or Other receipts.')
+        label=finance_text('label','an expense description or receipt category',200)
+        person=finance_text('person','the recipient' if kind=='expense' else 'the source or donor (use Anonymous if unknown)',200)
+        try:entry_date=date.fromisoformat(request.form.get('entry_date','')).isoformat()
+        except ValueError:raise ValueError('Enter a valid transaction date.') from None
+        amount=finance_money(request.form.get('amount',''))
+        if amount<=0:raise ValueError('Enter an amount greater than zero.')
+        db.execute('''INSERT INTO offline_finance_entries
+            (key,event_key,kind,entry_date,label,person,amount_cents,revision,created_at,updated_at)
+            VALUES (?,?,?,?,?,?,?,1,?,?) ON CONFLICT(key) DO UPDATE SET
+            entry_date=excluded.entry_date,label=excluded.label,person=excluded.person,
+            amount_cents=excluded.amount_cents,revision=revision+1,updated_at=excluded.updated_at''',
+            (key,event['key'],kind,entry_date,label,person,amount,now,now))
+        detail=dict(key=key,event=event['key'],kind=kind,entry_date=entry_date,label=label,person=person,amount_cents=amount,
+                    previous=dict(old) if old else None)
+    audit('finance_entry_'+action,detail=json.dumps(detail,ensure_ascii=False))
+    db.commit()
+    return jsonify(ok=True,key=key,revision=revision+1)
+
+
 @app.get('/event-registration/admin/finance/report.pdf')
 def event_finance_pdf():
     from html import escape
     from reportlab.lib import colors
     from reportlab.lib.pagesizes import A4
-    from reportlab.lib.styles import getSampleStyleSheet
-    from reportlab.platypus import SimpleDocTemplate,Paragraph,Spacer,LongTable,TableStyle
+    from reportlab.lib.styles import getSampleStyleSheet,ParagraphStyle
+    from reportlab.platypus import SimpleDocTemplate,Paragraph,Spacer,LongTable,TableStyle,PageBreak
     event=finance_event();db=get_db();db.execute('BEGIN')
-    try:data=finance_snapshot(event)
+    try:
+        data=finance_snapshot(event)
+        delegates=[dict(row) for row in db.execute('''SELECT number,name,area,church,paid FROM event_attendees
+            WHERE event_id=? AND complete=1 AND deleted_at='' ORDER BY area,church,name,number''',(event['id'],))]
     finally:db.rollback()
     body=io.BytesIO();styles=getSampleStyleSheet()
-    def text(value):return Paragraph(escape(str(value)),styles['BodyText'])
+    navy=colors.HexColor('#18344d');teal=colors.HexColor('#13776d');muted=colors.HexColor('#56677a')
+    styles['Title'].textColor=navy;styles['Title'].alignment=0
+    styles['Heading2'].textColor=navy
+    styles.add(ParagraphStyle('Cell',fontName='Helvetica',fontSize=8,leading=11,textColor=navy,wordWrap='CJK'))
+    styles.add(ParagraphStyle('CellRight',parent=styles['Cell'],alignment=2))
+    styles.add(ParagraphStyle('TableHead',parent=styles['Cell'],fontName='Helvetica-Bold',textColor=colors.white))
+    styles.add(ParagraphStyle('Note',parent=styles['BodyText'],fontSize=9,leading=13,textColor=muted))
+    def text(value,style='Cell'):return Paragraph(escape(str(value)),styles[style])
     def money(value):return 'PHP '+format(Decimal(value)/100,',.2f') if value is not None else 'Not set'
-    story=[Paragraph('Event finance report',styles['Title']),text(data['event_name']),
-           text('Generated '+utc_now().astimezone(PH_TZ).strftime('%d %B %Y, %I:%M %p')),
-           Spacer(1,14),Paragraph('Registration fees',styles['Heading2']),
-           text('Amount per delegate: '+money(data['fee_cents'])),text('Paid delegates: '+str(data['paid'])+' of '+str(data['registered'])),
-           text('Registration received: '+money(data['registration_received_cents'])),
-           text('Calculated from all paid delegates, including those awaiting printing or release.'),Spacer(1,10)]
-    def table(rows,widths):
-        result=LongTable([[text(cell) for cell in row] for row in rows],colWidths=widths,repeatRows=1,hAlign='LEFT')
-        result.setStyle(TableStyle([('BACKGROUND',(0,0),(-1,0),colors.HexColor('#e9eef5')),
-            ('VALIGN',(0,0),(-1,-1),'TOP'),('GRID',(0,0),(-1,-1),.4,colors.HexColor('#ccd5e1')),
+    generated=utc_now().astimezone(PH_TZ).strftime('%d %B %Y, %I:%M %p')+' PHT'
+    story=[text('IOWO DISTRICT 4 | EVENT FINANCE','Note'),Spacer(1,12),
+           Paragraph('Statement of receipts<br/>and expenses',styles['Title']),text(data['event_name'],'Heading2'),
+           text('Event dates: '+str(event['start_date'])+' to '+str(event['end_date']),'Note'),
+           text('Prepared as of '+generated,'Note'),Spacer(1,18),Paragraph('Financial summary',styles['Heading2'])]
+    def table(rows,widths,total=False):
+        result=LongTable([[text(cell,'TableHead' if index==0 else 'CellRight' if col==len(row)-1 else 'Cell')
+                          for col,cell in enumerate(row)] for index,row in enumerate(rows)],
+                         colWidths=widths,repeatRows=1,hAlign='LEFT')
+        commands=[('BACKGROUND',(0,0),(-1,0),navy),
+            ('ROWBACKGROUNDS',(0,1),(-1,-1),[colors.white,colors.HexColor('#f2f6f8')]),
+            ('VALIGN',(0,0),(-1,-1),'TOP'),('LINEBELOW',(0,0),(-1,0),1,teal),
+            ('LINEBELOW',(0,1),(-1,-1),.3,colors.HexColor('#dae3e9')),
             ('LEFTPADDING',(0,0),(-1,-1),7),('RIGHTPADDING',(0,0),(-1,-1),7),
-            ('TOPPADDING',(0,0),(-1,-1),6),('BOTTOMPADDING',(0,0),(-1,-1),6)]))
+            ('TOPPADDING',(0,0),(-1,-1),7),('BOTTOMPADDING',(0,0),(-1,-1),7)]
+        if total:commands.extend([('BACKGROUND',(0,-1),(-1,-1),colors.HexColor('#dceee9')),('LINEABOVE',(0,-1),(-1,-1),1,teal)])
+        result.setStyle(TableStyle(commands))
         return result
+    summary=[['Money received from','Amount (PHP)'],
+        ['Registration fees ('+str(data['paid'])+' paid delegates)',money(data['registration_received_cents'])],
+        ['Church contributions',money(data['contributions_received_cents'])],
+        ['Other receipts - donations, offerings and other income',money(data['other_received_cents'])],
+        ['TOTAL MONEY RECEIVED',money(data['total_received_cents'])]]
+    story.extend([table(summary,[355,150],True),Spacer(1,16),
+        table([['Funds reconciliation','Amount (PHP)'],['Total money received',money(data['total_received_cents'])],
+            ['Less: total expenses',money(data['expenses_cents'])],['MONEY REMAINING / (SHORTFALL)',money(data['balance_cents'])]],[355,150],True),
+        Spacer(1,14),text('Registration basis: '+str(data['paid'])+' paid of '+str(data['registered'])+
+            ' registered delegates, at '+money(data['fee_cents'])+' each.','Note'),
+        text('A negative remaining amount indicates expenses exceed recorded receipts.','Note')])
+    if data['fee_cents'] is None:
+        story.append(text('INCOMPLETE TOTALS: Set the registration amount in Finance to calculate registration receipts, total money received and money remaining.','Note'))
+    story.extend([Spacer(1,12),text('Report scope: saved records for this event on this laptop, through the preparation time above. '
+        'Registration receipts use the current fee and Paid status, including delegates awaiting printing or release. '
+        'Unpaid delegates, voided entries and unsaved inputs contribute no receipts. '
+        'This report does not reconcile bank balances or funds recorded elsewhere.','Note'),
+        Spacer(1,14),text('Supporting schedules follow: registration by area and delegate; church contributions; other receipts; itemized expenses.','Note'),
+        PageBreak(),Paragraph('01 | Registration receipts',styles['Heading2']),
+        text('Area summary. Only completed, non-deleted registrations are included.','Note'),Spacer(1,10)])
     area_rows=[['Area','Registered','Paid','Registration received']]+[[row['area'] or 'Unassigned',row['registered'],row['paid'],money(row['received_cents'])] for row in data['areas']]
     area_rows.append(['Total',data['registered'],data['paid'],money(data['registration_received_cents'])])
-    story.extend([table(area_rows,[70,95,65,275]),Spacer(1,18),Paragraph('Church contributions',styles['Heading2'])])
-    church_rows=[['Area','Church','Contribution received']]+[[row['area'] or 'Unassigned',row['church'],money(row['amount_cents'])] for row in data['churches']]
+    story.extend([table(area_rows,[70,95,65,275],True),Spacer(1,18),Paragraph('Registered delegates',styles['Heading2']),
+        text('All registered names are listed; only Paid delegates contribute to receipts.','Note'),Spacer(1,8)])
+    delegate_rows=[['No.','Registered name','Area / Church','Payment','Received']]
+    delegate_rows.extend([[row['number'],row['name'],(row['area'] or 'Unassigned')+' / '+(row['church'] or 'Unassigned'),
+        'Paid' if row['paid'] else 'Unpaid',money(data['fee_cents'] if row['paid'] else 0)] for row in delegates])
+    delegate_rows.append(['','Total registration receipts','','',money(data['registration_received_cents'])])
+    story.extend([table(delegate_rows,[35,145,145,55,125],True),PageBreak(),Paragraph('02 | Church contributions',styles['Heading2']),
+        text('Churches with a recorded contribution, including churches added in Finance.','Note'),Spacer(1,10)])
+    church_rows=[['Area','Church','Contribution received']]+[[row['area'] or 'Unassigned',row['church'],money(row['amount_cents'])]
+        for row in data['churches'] if row['amount_cents']>0]
+    if len(church_rows)==1:church_rows.append(['','No church contributions recorded',''])
     church_rows.append(['','Total church contributions',money(data['contributions_received_cents'])])
-    story.extend([table(church_rows,[65,280,160]),Spacer(1,15),
-        Paragraph('Total received: '+money(data['total_received_cents']),styles['Heading2']),
-        text('Saved laptop finance entries only. Unsaved inputs are excluded. Registration totals use the current per-delegate amount.')])
-    document=SimpleDocTemplate(body,pagesize=A4,rightMargin=45,leftMargin=45,topMargin=40,bottomMargin=40)
-    document.build(story)
+    story.append(table(church_rows,[65,280,160],True))
+    for kind,title,person_title,total_key in [('other','03 | Other receipts','Source / donor','other_received_cents'),
+                                            ('expense','04 | Expenses','Received by','expenses_cents')]:
+        story.extend([PageBreak(),Paragraph(title,styles['Heading2'])])
+        entries=[row for row in data['entries'] if row['kind']==kind]
+        story.extend([text(str(len(entries))+' saved transaction(s). Voided entries are excluded.','Note'),Spacer(1,10)])
+        rows=[['Date','Description / category',person_title,'Amount']]
+        rows.extend([[row['entry_date'],row['label'],row['person'],money(row['amount_cents'])] for row in entries])
+        if not entries:rows.append(['','No transactions recorded','',''])
+        rows.append(['','Total '+('other receipts' if kind=='other' else 'expenses'),'',money(data[total_key])])
+        story.append(table(rows,[65,175,145,120],True))
+    def page_frame(canvas,document):
+        canvas.saveState();width,height=A4
+        canvas.setStrokeColor(teal);canvas.setLineWidth(1);canvas.line(45,height-30,width-45,height-30)
+        canvas.setFont('Helvetica',8);canvas.setFillColor(muted)
+        canvas.drawString(45,25,'IOWO District 4 | Finance | '+generated)
+        canvas.drawRightString(width-45,25,'Page '+str(document.page));canvas.restoreState()
+    document=SimpleDocTemplate(body,pagesize=A4,rightMargin=45,leftMargin=45,topMargin=48,bottomMargin=48,
+        title='Event finance report - '+data['event_name'],author='IOWO District 4')
+    document.build(story,onFirstPage=page_frame,onLaterPages=page_frame)
     return send_file(io.BytesIO(body.getvalue()),mimetype='application/pdf',as_attachment=True,
                      download_name='District4-Finance-'+utc_now().astimezone(PH_TZ).strftime('%Y-%m-%d')+'.pdf')
 

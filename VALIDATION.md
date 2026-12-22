@@ -1,5 +1,29 @@
 # Validation — 22 December 2026
 
+## Version 0.3.15 finance receipts, expenses and detailed reports
+
+- All 127 temporary-data unit tests pass, including 19 finance tests. New cases
+  verify finance-only church creation, duplicate identity checks, event isolation,
+  exact money totals, unknown registration fees, shortfalls, edits, voids, concurrent
+  saves, lost-response retries, authorization checks and ledger backup contents.
+- The source and packaged WebView2 walkthroughs pass on the laptop and a 420px phone layout.
+  Both exercise all four tabs, new churches, expenses, other receipts, editing,
+  voiding and unsaved-input PDF protection. Dropping a response after a committed
+  save preserves the form; a manual retry creates no duplicate transaction.
+- A six-page PDF generated entirely from synthetic data was rendered and visually
+  inspected: page one reconciles income by source, total expenses and remaining
+  funds; later pages show area totals, paid/unpaid delegate names and churches,
+  church contributions, other receipts and expense recipients. Large schedules,
+  repeating headers, long descriptions, escaped text and empty reports also pass.
+  The church contribution schedule excludes churches with zero contributions;
+  they remain available for entry in Finance and for delegate church affiliations.
+- The built executable matches the tested source code and UI. Runtime records,
+  credentials and private certificates are excluded; website integration copies
+  remain identical. Isolated installation, full/update-only upgrades, installed-app
+  self-check and uninstall pass, as do synthetic update success and rollback checks.
+- No live records were used or changed. Version 0.3.15 is distributed as an update
+  installer only; connected phones should refresh Admin after the laptop restarts.
+
 ## Version 0.3.14 direct church contribution entry
 
 - All 120 temporary-data tests pass. Church contribution saves work after Admin

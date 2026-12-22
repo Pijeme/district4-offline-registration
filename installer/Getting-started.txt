@@ -37,10 +37,17 @@ Confirm the listed attendees only after handing over their physical IDs.
 An individual Release / Share button is also available for each attendee.
 
 YOUR DATA
-Finance contains the registration amount per delegate, paid counts and receipts
-by area, church contribution inputs and saved totals. Unlock editing using the
-website event-admin password. Verify with the website once if requested; later
-unlocks work offline. Save edited amounts before choosing Download PDF.
+Finance has Registration, Church contribution, Expenses and Other receipts tabs.
+Add contributing churches missing from the list. Record dated expenses with a
+description, amount and recipient; record donations, offerings and other receipts
+with their source. Edit or void entries to correct mistakes. Church contributions,
+expenses and other receipts are editable after Admin sign-in.
+Unlock the registration amount using the website event-admin password. Verify
+with the website once if requested; later unlocks work offline.
+Save all edited inputs before choosing Download financial report. The PDF begins
+with income, expenses and money remaining, followed by registered delegate names,
+contributing churches, other receipts and itemized expenses. The church contribution
+schedule includes only churches with an amount greater than zero.
 Finance amounts are saved per event on this laptop and are included in backups.
 Website transfers continue to exchange attendee records and payment statuses,
 not these local finance amounts.

@@ -36,7 +36,7 @@ from PIL import Image, ImageTk
 
 ROOT = Path(getattr(sys, '_MEIPASS', Path(__file__).resolve().parent))
 TITLE = 'IOWO District 4 · Offline Registration'
-APP_VERSION='0.3.14'
+APP_VERSION='0.3.15'
 
 
 def acquire_application_lock(path):
@@ -1534,6 +1534,7 @@ def contribution_edit_smoke_test(host,document,action,wait_for,prefix):
     assert host.testing
     from decimal import Decimal
     window=host.window
+    window.evaluate_js(document+".getElementById('financeChurchTab').click()")
     original=window.evaluate_js(document+".querySelector('#eventFinanceChurchRows input').value")
     key=window.evaluate_js(document+".querySelector('#eventFinanceChurchRows input').dataset.churchKey")
     changed=format(Decimal(original)+Decimal('0.01'),'.2f')
@@ -1546,6 +1547,61 @@ def contribution_edit_smoke_test(host,document,action,wait_for,prefix):
             if saved['amount_cents']!=int(Decimal(value)*100):raise RuntimeError('Direct church contribution save was not preserved.')
     flags[prefix+'_contributions_save_without_unlock']=True
     flags[prefix+'_contributions_leave_fee_locked']=window.evaluate_js(document+".getElementById('eventFinanceFee').readOnly")
+    window.evaluate_js(document+".getElementById('financeRegistrationTab').click()")
+    return flags
+
+
+def finance_ledger_smoke_test(host,document,action,wait_for,prefix):
+    """Exercise finance forms and tabs in the real browser with temporary data."""
+    assert host.testing
+    window=host.window;flags={}
+    def js(script):return '(()=>{const d='+document+';'+script+'})()'
+    def check(expression):return window.evaluate_js(js('return '+expression))
+    def step(script,condition):action(js(script),js('return '+condition))
+    ready="!d.getElementById('eventFinanceRefresh').disabled&&!d.querySelector('[data-finance-entry-form] button[type=submit]').disabled"
+    def fill(kind,amount,label):
+        return "const f=d.querySelector('[data-finance-entry-form=\""+kind+"\"]');f.elements.label.value="+json.dumps(label)+";f.elements.person.value='Synthetic Person';f.elements.amount.value="+json.dumps(amount)+";f.elements.label.dispatchEvent(new d.defaultView.Event('input',{bubbles:true}));"
+    flags[prefix+'_four_finance_tabs']=check("d.querySelectorAll('[data-finance-tab]').length===4&&d.querySelectorAll('[data-finance-section]:not([hidden])').length===1")
+    step("d.getElementById('financeChurchTab').click();d.querySelector('.event-finance-add').open=true;const f=d.getElementById('eventFinanceNewChurchForm');f.elements.church.value='Synthetic New Church "+prefix+"';f.elements.area.value='Visiting';f.elements.amount.value='15.75';f.elements.church.dispatchEvent(new d.defaultView.Event('input',{bubbles:true}));f.requestSubmit();",
+         "d.getElementById('eventFinanceChurchRows').textContent.includes('Synthetic New Church "+prefix+"')&&"+ready)
+    flags[prefix+'_new_church_finance_saved']=True
+    step("d.getElementById('financeExpensesTab').click();"+fill('expense','25.50','Synthetic venue '+prefix),
+         "d.getElementById('eventFinancePDF').getAttribute('aria-disabled')==='true'")
+    flags[prefix+'_unsaved_receipt_blocks_pdf']=True
+    step("d.querySelector('[data-finance-entry-form=expense]').requestSubmit();",
+         "d.querySelector('[data-finance-entry-rows=expense]').textContent.includes('Synthetic venue "+prefix+"')&&"+ready)
+    flags[prefix+'_expense_saved']=True
+    step("const rows=d.querySelector('[data-finance-entry-rows=expense]');[...rows.querySelectorAll('tr')].find(row=>row.textContent.includes('Synthetic venue "+prefix+"')).querySelector('[data-entry-action=Edit]').click();",
+         "!d.querySelector('[data-finance-entry-form=expense] [data-finance-cancel]').hidden")
+    step(fill('expense','30.25','Synthetic venue '+prefix)+"f.requestSubmit();",
+         "d.querySelector('[data-finance-entry-rows=expense]').textContent.includes('30.25')&&"+ready)
+    flags[prefix+'_expense_edited']=True
+    step("d.getElementById('financeOthersTab').click();"+fill('other','80.75','Synthetic donation '+prefix)+"f.requestSubmit();",
+         "d.querySelector('[data-finance-entry-rows=other]').textContent.includes('Synthetic donation "+prefix+"')&&"+ready)
+    flags[prefix+'_other_receipt_saved']=True
+    # Drop one response after the server commits. A manual retry must not duplicate it.
+    window.evaluate_js(js("const w=d.defaultView;w.financeOriginalFetch=w.fetch;w.financeSaveCalls=0;w.fetch=async function(url,options){if(String(url).includes('/finance/entries/')&&options?.method==='POST'){w.financeSaveCalls++;const response=await w.financeOriginalFetch.call(w,url,options);throw new w.TypeError('Synthetic response loss');}return w.financeOriginalFetch.call(w,url,options);};"))
+    try:
+        step(fill('other','5.25','Synthetic retry '+prefix)+"f.requestSubmit();",
+             "d.getElementById('eventFinanceStatus').textContent.includes('interrupted')&&"+ready)
+        flags[prefix+'_failed_save_keeps_form_and_no_retry']=check("d.querySelector('[data-finance-entry-form=other]').elements.amount.value==='5.25'&&d.defaultView.financeSaveCalls===1")
+    finally:
+        window.evaluate_js(js('d.defaultView.fetch=d.defaultView.financeOriginalFetch;'))
+    step("d.querySelector('[data-finance-entry-form=other]').requestSubmit();",
+         "d.getElementById('eventFinanceStatus').textContent.includes('another window')&&"+ready)
+    with host.core.app.app_context():
+        flags[prefix+'_lost_response_retry_does_not_duplicate']=host.core.get_db().execute(
+            'SELECT COUNT(*) FROM offline_finance_entries WHERE label=?',('Synthetic retry '+prefix,)).fetchone()[0]==1
+    step("d.getElementById('eventFinanceRefresh').click();","d.getElementById('eventConfirmDialog').open")
+    step("d.getElementById('eventConfirmYes').click();","d.getElementById('eventFinancePDF').getAttribute('aria-disabled')==='false'&&"+ready)
+    step("d.getElementById('financeExpensesTab').click();const rows=d.querySelector('[data-finance-entry-rows=expense]');[...rows.querySelectorAll('tr')].find(row=>row.textContent.includes('Synthetic venue "+prefix+"')).querySelector('[data-entry-action=Void]').click();",
+         "d.getElementById('eventConfirmDialog').open")
+    step("d.getElementById('eventConfirmYes').click();",
+         "!d.querySelector('[data-finance-entry-rows=expense]').textContent.includes('Synthetic venue "+prefix+"')&&"+ready)
+    flags[prefix+'_voided_expense_removed']=True
+    window.evaluate_js(js("d.getElementById('financeOthersTab').click()"))
+    flags[prefix+'_only_selected_finance_panel_visible']=check("d.querySelectorAll('[data-finance-section]:not([hidden])').length===1&&!d.getElementById('financeOthersPanel').hidden")
+    flags[prefix+'_finance_forms_fit_viewport']=check("d.getElementById('financeOthersPanel').getBoundingClientRect().right<=d.defaultView.innerWidth+1&&[...d.querySelectorAll('#financeOthersPanel form input')].every(input=>input.getBoundingClientRect().right<=d.defaultView.innerWidth+1)")
     return flags
 
 
@@ -1588,6 +1644,7 @@ def mobile_finance_smoke_test(host,action,wait_for):
         action("document.getElementById('eventFinanceLock').click()","document.getElementById('eventFinanceFee').readOnly&&[...document.querySelectorAll('#eventFinanceChurchRows input')].every(input=>!input.readOnly)")
         flags['mobile_finance_relocks']=True
         flags['mobile_finance_fee_lock_preserves_contributions']=True
+        flags.update(finance_ledger_smoke_test(host,'document',action,wait_for,'mobile'))
         return flags
     finally:
         try:
@@ -1943,6 +2000,7 @@ def desktop_smoke_test(host,report):
         window.evaluate_js("(()=>{const d=document.getElementById('adminFrame').contentDocument;d.defaultView.fetch(d.getElementById('eventFinancePDF').href,{credentials:'same-origin'}).then(async response=>{const bytes=new Uint8Array(await response.arrayBuffer());d.body.dataset.financePdf=(response.status===200&&response.headers.get('Content-Type').includes('application/pdf')&&bytes.length>1000&&String.fromCharCode(...bytes.slice(0,5))==='%PDF-')?'ok':'failed';});})()")
         wait_for("document.getElementById('adminFrame').contentDocument.body.dataset.financePdf==='ok'")
         result['finance_pdf_download_response']=True
+        result.update(finance_ledger_smoke_test(host,"document.getElementById('adminFrame').contentDocument",action,wait_for,'desktop'))
         if host.capture:
             window.evaluate_js("document.getElementById('adminFrame').contentDocument.getElementById('eventFinancePanel').scrollIntoView({block:'start'})")
             time.sleep(.2)

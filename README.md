@@ -36,7 +36,7 @@ The latest full setup is 0.3.13. Install subsequent releases through **App updat
 normal releases provide only the update installer.
 
 - **Run immediately:** open `Start IOWO Offline Registration.cmd` or
-  `dist\IOWO Offline Registration 0.3.14.exe`.
+  `dist\IOWO Offline Registration 0.3.15.exe`.
 - **Install for your Windows user:** double-click `Install.cmd`. It copies the
   executable into your user Programs folder and creates Desktop/Start Menu
   shortcuts. Administrator installation rights and a separate Python installation
@@ -235,8 +235,30 @@ connection. Later unlocking works offline with the locally verified password; no
 password is included in source or installers. Fee editing locks after 15 minutes or
 when you choose **Lock registration amount**. Church contributions remain editable.
 All changes require valid admin access and reject
-concurrent overwrites. **Download PDF** exports the saved area/church breakdowns
-and totals; save any edited inputs before exporting.
+concurrent overwrites.
+
+Finance has four tabs: **Registration**, **Church contribution**, **Expenses** and
+**Other receipts**. Use **Add a new church** for contributors outside the cached
+directory; its name, optional area and contribution are saved for this event's
+finances without changing the website directory. Existing church amounts remain
+editable in the list.
+
+For each expense, enter the date, description, amount and person who received the
+payment. For other receipts, enter the date, category (such as donation or offering),
+amount and source/donor; use Anonymous when unknown. **Edit** corrects an entry;
+**Void** excludes it from totals and reports while retaining its local record.
+These entries require Admin sign-in and are included in laptop backups. All money
+uses exact centavo amounts. A save retry cannot add the same entry twice, and
+concurrent edits require refreshing before retrying.
+
+**Download financial report** creates a PDF whose first page shows income by
+source, total receipts, expenses and money remaining (or a negative shortfall).
+Following pages show registration by area and every registered delegate's name,
+church, payment status and calculated receipt; contributing churches and their
+contributions; donations/other receipts; and itemized expenses with recipients.
+Set the registration amount to complete the combined totals. Save or discard all
+unfinished inputs before exporting. Financial records remain local; manual website
+transfers continue to exchange registration records only.
 
 Check the IDs that physically printed in each job and choose **Mark selected as printed**.
 Confirmed IDs disappear immediately from Print jobs; a batch and its printer

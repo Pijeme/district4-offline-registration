@@ -582,6 +582,156 @@ class FinanceTests(RegistrationFixture):
     def contributions(self,changes):
         return self.client.post(self.base+'/contributions',headers=self.headers,data=dict(event_key=EVENT,changes=json.dumps(changes)))
 
+    def entry(self,key=None,**values):
+        payload=dict(event_key=EVENT,kind='expense',entry_date='2026-12-22',label='Venue rental',
+                     person='Synthetic Recipient',amount='100.25',revision=0)
+        payload.update(values)
+        return self.client.post(self.base+'/entries/'+(key or uuid.uuid4().hex),headers=self.headers,data=payload)
+
+    def new_church(self,**values):
+        payload=dict(event_key=EVENT,area='Visiting',church='Synthetic Visiting Church',amount='150.75')
+        payload.update(values)
+        return self.client.post(self.base+'/churches',headers=self.headers,data=payload)
+
+    def test_new_church_finance_only_duplicate_protection_and_directory_refresh(self):
+        with patch.object(core,'website_request',side_effect=AssertionError('Finance stays offline')):
+            response=self.new_church();self.assertEqual(response.status_code,201,response.text)
+            church=next(row for row in self.summary()['churches'] if row['key']==response.json['key'])
+            self.assertEqual((church['amount_cents'],church['revision']),(15075,1))
+            self.assertEqual(self.new_church(church='  SYNTHETIC   Visiting Church ',area='visiting').status_code,409)
+            self.assertEqual(self.summary()['contributions_received_cents'],15075)
+            self.assertEqual(self.new_church(church='Test Church',area='1').status_code,409)
+            self.assertEqual(self.new_church(church='  ').status_code,400)
+            self.assertEqual(self.new_church(church='Area Overseer').status_code,400)
+            with core.app.app_context():
+                db=core.get_db()
+                self.assertEqual(db.execute('SELECT COUNT(*) FROM sheet_accounts_cache').fetchone()[0],1)
+                db.execute("INSERT INTO sheet_accounts_cache VALUES (2,'Test Pastor','Visiting','Synthetic Visiting Church','','Pastor')")
+                db.commit()
+            self.assertEqual(len(self.summary()['churches']),2)
+            self.assertEqual(self.contributions([dict(key=church['key'],amount='160.50',revision=1)]).status_code,200)
+            self.assertEqual(self.summary()['contributions_received_cents'],16050)
+
+    def test_ledger_totals_edits_voids_and_unknown_fee(self):
+        self.create_person(paid=1)
+        key=uuid.uuid4().hex
+        with patch.object(core,'website_request',side_effect=AssertionError('No online finance exchange')):
+            self.assertEqual(self.new_church().status_code,201)
+            self.assertEqual(self.entry(key).status_code,200)
+            self.assertEqual(self.entry(kind='other',label='Offering',person='Anonymous',amount='200.50').status_code,200)
+            data=self.summary()
+            self.assertEqual((data['expenses_cents'],data['other_received_cents']),(10025,20050))
+            self.assertIsNone(data['total_received_cents']);self.assertIsNone(data['balance_cents'])
+            self.unlock();self.assertEqual(self.fee('250.25').status_code,200)
+            data=self.summary()
+            self.assertEqual((data['total_received_cents'],data['balance_cents']),(60150,50125))
+            self.assertEqual(self.entry(key,revision=1,amount='700').status_code,200)
+            self.assertEqual(self.summary()['balance_cents'],-9850)
+            self.assertEqual(self.entry(key,revision=2,action='void').status_code,200)
+            data=self.summary();self.assertEqual(data['expenses_cents'],0);self.assertEqual(data['balance_cents'],60150)
+            self.assertEqual(len(data['entries']),1)
+            self.assertEqual(self.entry(key,revision=3).status_code,409)
+            with core.app.app_context():
+                saved=core.get_db().execute('SELECT * FROM offline_finance_entries WHERE key=?',(key,)).fetchone()
+                self.assertTrue(saved['voided_at']);self.assertEqual(saved['revision'],3)
+                self.assertEqual(core.get_db().execute("SELECT COUNT(*) FROM offline_activity WHERE action='finance_entry_void'").fetchone()[0],1)
+
+    def test_ledger_retries_conflicts_validation_and_event_isolation(self):
+        key=uuid.uuid4().hex
+        self.assertEqual(self.entry(key).status_code,200)
+        self.assertEqual(self.entry(key).status_code,409)
+        self.assertEqual(self.entry(key,revision=1,label='Corrected expense').status_code,200)
+        self.assertEqual(self.entry(key,revision=1,amount='999').status_code,409)
+        self.assertEqual(self.entry(key,revision=2,kind='other').status_code,400)
+        for changes in [dict(amount=value) for value in ['0','-1','1.001','NaN','1e3','9999999999','']]+[
+                dict(label=' '),dict(person=''),dict(person='x'*201),dict(label='x'*201),
+                dict(entry_date='2026-02-30'),dict(kind='invalid'),dict(action='delete'),dict(revision='invalid')]:
+            self.assertIn(self.entry(**changes).status_code,[400,409],changes)
+        self.assertEqual(self.entry(key,revision=2,event_key='f'*32).status_code,409)
+        self.assertEqual(self.new_church(event_key='f'*32).status_code,409)
+        self.assertEqual(len(self.summary()['entries']),1)
+        self.assertEqual(self.summary()['expenses_cents'],10025)
+        with core.app.app_context():
+            core.get_db().execute("UPDATE offline_finance_entries SET event_key=? WHERE key=?",('f'*32,key));core.get_db().commit()
+        self.assertEqual(self.entry(key,revision=2).status_code,409)
+        self.assertEqual(self.summary()['entries'],[])
+
+    def test_new_finance_writes_require_admin_csrf_origin_and_keep_registration_unchanged(self):
+        person=self.create_person(paid=1);before=self.db_person(person['key'])
+        for path,values in [('/churches',dict(area='1',church='New Church',amount='5')),
+                            ('/entries/'+uuid.uuid4().hex,dict(kind='expense',amount='5',label='Test',person='Test',entry_date='2026-12-22',revision=0))]:
+            payload=dict(event_key=EVENT,**values)
+            self.assertEqual(core.app.test_client().post(self.base+path,data=payload).status_code,403)
+            self.assertEqual(self.client.post(self.base+path,data=payload).status_code,400)
+            self.assertEqual(self.client.post(self.base+path,data=payload,headers={**self.headers,'Origin':'https://evil.test'}).status_code,403)
+            self.assertEqual(self.client.post(self.base+path,data=payload,headers=self.headers,environ_overrides={'REMOTE_ADDR':'192.168.137.20'}).status_code,200 if path.startswith('/entries') else 201)
+        self.assertEqual(self.db_person(person['key']),before)
+
+    def test_concurrent_ledger_saves_and_new_church_additions_never_duplicate(self):
+        clients=[core.app.test_client() for _ in range(2)]
+        pairs=[(client,self.csrf(client,admin=True)) for client in clients];key=uuid.uuid4().hex
+        def entry_save(pair):
+            client,headers=pair
+            return client.post(self.base+'/entries/'+key,headers=headers,data=dict(event_key=EVENT,kind='other',
+                entry_date='2026-12-22',label='Donation',person='Synthetic Donor',amount='20.25',revision=0)).status_code
+        def church_save(pair):
+            client,headers=pair
+            return client.post(self.base+'/churches',headers=headers,data=dict(event_key=EVENT,area='2',church='New Church',amount='10')).status_code
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            self.assertEqual(sorted(pool.map(entry_save,pairs)),[200,409])
+            self.assertEqual(sorted(pool.map(church_save,pairs)),[201,409])
+        self.assertEqual(self.summary()['other_received_cents'],2025)
+        self.assertEqual(self.summary()['contributions_received_cents'],1000)
+
+    def test_detailed_pdf_summary_first_page_and_ledger_backup(self):
+        self.create_person(name='Synthetic Paid Delegate',paid=1)
+        self.create_person(name='Synthetic Unpaid Delegate')
+        self.create_person(name='Excluded Deleted Delegate',paid=1,deleted_at=core.utc_now_iso())
+        with core.app.app_context():
+            db=core.get_db()
+            db.execute("INSERT INTO sheet_accounts_cache VALUES (2,'Synthetic Pastor','2','Noncontributing Directory Church','','Pastor')")
+            db.commit()
+        self.assertEqual(self.new_church(church='Noncontributing Added Church',amount='0').status_code,201)
+        self.unlock();self.assertEqual(self.fee('250.25').status_code,200)
+        self.new_church();self.entry(label='Room hire',person='Synthetic Payee',amount='100.25')
+        self.entry(kind='other',label='Special offering',person='Synthetic Donor',amount='200.50')
+        key=uuid.uuid4().hex;self.entry(key,label='Voided entry');self.entry(key,revision=1,action='void')
+        with patch('reportlab.rl_config.pageCompression',0):report=self.client.get(self.base+'/report.pdf')
+        self.assertEqual(report.status_code,200)
+        for value in [b'Synthetic Paid Delegate',b'Synthetic Unpaid Delegate',b'Synthetic Visiting Church',
+                      b'Room hire',b'Synthetic Payee',b'Special offering',b'Synthetic Donor',b'PHP 601.50',b'PHP 501.25']:
+            self.assertIn(value,report.data)
+        self.assertNotIn(b'Excluded Deleted Delegate',report.data);self.assertNotIn(b'Voided entry',report.data)
+        self.assertNotIn(b'Noncontributing Directory Church',report.data)
+        self.assertNotIn(b'Noncontributing Added Church',report.data)
+        self.assertTrue({'Noncontributing Directory Church','Noncontributing Added Church'}.issubset(
+            {row['church'] for row in self.summary()['churches']}))
+        pages=re.findall(rb'\nstream\r?\n(.*?)endstream',report.data,re.S)
+        first=next(page for page in pages if b'Financial summary' in page)
+        self.assertIn(b'TOTAL MONEY RECEIVED',first);self.assertIn(b'MONEY REMAINING',first)
+        self.assertIn(b'PHP 501.25',first);self.assertNotIn(b'Registered delegates',first)
+        with core.app.app_context():backup=core.create_backup()
+        with zipfile.ZipFile(backup) as archive:
+            snapshot=self.root/'ledger-backup.db';snapshot.write_bytes(archive.read('registration.db'))
+        with closing(sqlite3.connect(snapshot)) as saved:
+            self.assertEqual(saved.execute('SELECT COUNT(*) FROM offline_finance_entries').fetchone()[0],3)
+            self.assertTrue(saved.execute('SELECT voided_at FROM offline_finance_entries WHERE key=?',(key,)).fetchone()[0])
+
+    def test_pdf_large_schedules_long_escaped_text_and_empty_records(self):
+        with patch('reportlab.rl_config.pageCompression',0):empty=self.client.get(self.base+'/report.pdf')
+        self.assertIn(b'INCOMPLETE TOTALS',empty.data)
+        self.assertIn(b'No transactions recorded',empty.data)
+        self.assertIn(b'No church contributions recorded',empty.data)
+        self.unlock();self.fee('10')
+        for index in range(85):self.create_person(name='Synthetic Delegate '+str(index),paid=index%2,church='Church '+str(index))
+        for index in range(30):
+            self.entry(kind='other' if index%2 else 'expense',label=('Venue & supplies <special> '+str(index)+' ')*5,
+                person='Long Recipient Name '*8)
+        with patch('reportlab.rl_config.pageCompression',0):report=self.client.get(self.base+'/report.pdf')
+        self.assertEqual(report.status_code,200)
+        self.assertGreater(len(re.findall(rb'/Type /Page\b',report.data)),8)
+        self.assertIn(b'Venue & supplies <special>',report.data)
+
     def test_all_paid_count_even_before_print_release_and_exclude_deleted_or_drafts(self):
         paid=self.create_person(paid=1,area='1')
         self.create_person(paid=1,physical_printed=1,released=1,area='2')
