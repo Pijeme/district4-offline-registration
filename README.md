@@ -32,9 +32,11 @@ if missing. Python and a separate runtime download are not needed. No attendee
 records, passwords, laptop settings or certificates from this laptop are included.
 The recipient creates their own software password and signs into the website's
 event-admin account for the first event download; that step needs internet access.
+The latest full setup is 0.3.13. Install subsequent releases through **App updates**;
+normal releases provide only the update installer.
 
 - **Run immediately:** open `Start IOWO Offline Registration.cmd` or
-  `dist\IOWO Offline Registration 0.3.13.exe`.
+  `dist\IOWO Offline Registration 0.3.14.exe`.
 - **Install for your Windows user:** double-click `Install.cmd`. It copies the
   executable into your user Programs folder and creates Desktop/Start Menu
   shortcuts. Administrator installation rights and a separate Python installation
@@ -222,11 +224,17 @@ updates immediately. Use **Save contributions** to update saved receipts. Both
 registration and contribution amounts are stored per event on this laptop and are
 included in database backups; website transfers do not exchange these amounts.
 
-Use **Unlock editing** with the website event-admin password. On an older laptop,
+Church contributions are editable directly after Admin sign-in on the laptop or
+connected phones. Enter amounts and choose **Save contributions**; no additional
+Finance unlock or website password is needed for these church entries.
+
+Use **Unlock registration amount** with the website event-admin password to
+change the per-delegate fee. On an older laptop,
 verify it once using the explicit **Verify with website now** option and an internet
 connection. Later unlocking works offline with the locally verified password; no
-password is included in source or installers. Editing locks after 15 minutes or
-when you choose Lock editing. All changes require valid admin access and reject
+password is included in source or installers. Fee editing locks after 15 minutes or
+when you choose **Lock registration amount**. Church contributions remain editable.
+All changes require valid admin access and reject
 concurrent overwrites. **Download PDF** exports the saved area/church breakdowns
 and totals; save any edited inputs before exporting.
 
@@ -303,10 +311,11 @@ undo controls remain available.
 ## Finance on remote mobile Admin
 
 Version 0.3.13 makes **Finance** available to signed-in mobile admins on the same
-laptop connection. Read totals, unlock with the website password already verified
-on the laptop, save registration fees and church contributions, and download the
-PDF. Mobile and laptop edits use the same records and reject conflicting saves.
-Editing still relocks after 15 minutes or with **Lock editing**. If the password
+laptop connection. Read totals, save church contributions directly and download
+the PDF. Version 0.3.14 removes the extra Finance lock from church contributions.
+Unlock with the website password already verified on the laptop only when changing
+the registration amount. Mobile and laptop edits use the same records and reject
+conflicting saves. Fee editing relocks after 15 minutes or with **Lock registration amount**. If the password
 needs online verification, the laptop administrator must perform that explicit
 step on the laptop. Website upload/download controls remain laptop-only.
 

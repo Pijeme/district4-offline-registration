@@ -646,6 +646,30 @@ class FinanceTests(RegistrationFixture):
             self.assertEqual(self.client.post('/offline/sync/download/prepare',headers=self.headers,environ_overrides=remote).status_code,403)
             website.assert_not_called()
 
+    def test_church_contributions_editable_for_admin_without_finance_unlock_or_website_password(self):
+        settings=core.load_settings();settings.pop('website_admin_password_hash',None);settings.pop('website_admin_password_origin',None);core.save_settings(settings)
+        with patch.object(core,'website_request',side_effect=AssertionError('Contribution editing must stay offline')):
+            for revision,(address,amount) in enumerate((('127.0.0.1','100.25'),('192.168.137.20','200.50'),('192.168.137.21','300.75'))):
+                client=core.app.test_client();headers=self.csrf(client,admin=True)
+                summary=client.get(self.base,environ_overrides={'REMOTE_ADDR':address}).json
+                self.assertFalse(summary['unlocked'])
+                church=summary['churches'][0]
+                response=client.post(self.base+'/contributions',headers=headers,
+                    data=dict(event_key=EVENT,changes=json.dumps([dict(key=church['key'],amount=amount,revision=revision)])),
+                    environ_overrides={'REMOTE_ADDR':address})
+                self.assertEqual(response.status_code,200,response.text)
+            self.assertEqual(self.summary()['contributions_received_cents'],30075)
+            self.assertEqual(self.fee().status_code,403)
+
+    def test_direct_church_edits_still_require_admin_csrf_origin_and_current_event(self):
+        church=self.summary()['churches'][0]
+        payload=dict(event_key=EVENT,changes=json.dumps([dict(key=church['key'],amount='50',revision=0)]))
+        self.assertEqual(core.app.test_client().post(self.base+'/contributions',data=payload).status_code,403)
+        self.assertEqual(self.client.post(self.base+'/contributions',data=payload).status_code,400)
+        self.assertEqual(self.client.post(self.base+'/contributions',data=payload,headers={**self.headers,'Origin':'https://evil.test'}).status_code,403)
+        self.assertEqual(self.client.post(self.base+'/contributions',data={**payload,'event_key':'f'*32},headers=self.headers).status_code,409)
+        self.assertEqual(self.summary()['contributions_received_cents'],0)
+
     def test_first_password_verification_is_explicit_and_cached_only_as_hash(self):
         settings=core.load_settings();settings.pop('website_admin_password_hash');core.save_settings(settings)
         with patch('app.website_request') as network:

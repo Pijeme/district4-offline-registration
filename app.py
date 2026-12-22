@@ -1300,7 +1300,7 @@ def event_finance_lock():
 @app.post('/event-registration/admin/finance/fee')
 def event_finance_fee():
     event=finance_event()
-    if not finance_unlocked(event):return jsonify(ok=False,code='FINANCE_LOCKED',error='Unlock Finance with the website password before saving.'),403
+    if not finance_unlocked(event):return jsonify(ok=False,code='FINANCE_LOCKED',error='Unlock the registration amount with the website password before saving this fee.'),403
     cents=finance_money(request.form.get('amount',''));revision=request.form.get('revision',type=int)
     db=get_db();db.execute('BEGIN IMMEDIATE')
     old=db.execute('SELECT revision FROM offline_event_finance WHERE event_key=?',(event['key'],)).fetchone()
@@ -1315,7 +1315,6 @@ def event_finance_fee():
 @app.post('/event-registration/admin/finance/contributions')
 def event_finance_contributions():
     event=finance_event()
-    if not finance_unlocked(event):return jsonify(ok=False,code='FINANCE_LOCKED',error='Unlock Finance with the website password before saving.'),403
     try:changes=json.loads(request.form.get('changes',''))
     except (ValueError,TypeError):raise ValueError('Send the edited church contributions.') from None
     if not isinstance(changes,list) or not 1<=len(changes)<=2000:raise ValueError('Select between 1 and 2000 church amounts to save.')

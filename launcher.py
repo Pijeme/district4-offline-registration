@@ -36,7 +36,7 @@ from PIL import Image, ImageTk
 
 ROOT = Path(getattr(sys, '_MEIPASS', Path(__file__).resolve().parent))
 TITLE = 'IOWO District 4 · Offline Registration'
-APP_VERSION='0.3.13'
+APP_VERSION='0.3.14'
 
 
 def acquire_application_lock(path):
@@ -1529,6 +1529,26 @@ def release_scan_smoke_test(host,action,wait_for):
           t.streams.forEach(stream=>stream.getTracks().forEach(track=>track.stop()));delete w.releaseScanTest;})()''')
 
 
+def contribution_edit_smoke_test(host,document,action,wait_for,prefix):
+    """Edit and restore a synthetic church amount while the fee stays locked."""
+    assert host.testing
+    from decimal import Decimal
+    window=host.window
+    original=window.evaluate_js(document+".querySelector('#eventFinanceChurchRows input').value")
+    key=window.evaluate_js(document+".querySelector('#eventFinanceChurchRows input').dataset.churchKey")
+    changed=format(Decimal(original)+Decimal('0.01'),'.2f')
+    flags={prefix+'_contributions_editable_without_unlock':window.evaluate_js("(()=>{const d="+document+";return d.getElementById('eventFinanceFee').readOnly&&[...d.querySelectorAll('#eventFinanceChurchRows input')].every(input=>!input.readOnly);})()")}
+    for value in (changed,original):
+        action("(()=>{const d="+document+",input=d.querySelector('#eventFinanceChurchRows input');input.value="+json.dumps(value)+";input.dispatchEvent(new d.defaultView.Event('input'));d.getElementById('eventFinanceSaveChurches').click();})()",
+               document+".getElementById('eventFinanceStatus').textContent.includes('Church contributions saved')&&!"+document+".querySelector('#eventFinanceChurchRows input').readOnly")
+        with host.core.app.app_context():
+            saved=host.core.get_db().execute('SELECT amount_cents FROM offline_church_contributions WHERE event_key=? AND church_key=?',(host.core.event_current()['key'],key)).fetchone()
+            if saved['amount_cents']!=int(Decimal(value)*100):raise RuntimeError('Direct church contribution save was not preserved.')
+    flags[prefix+'_contributions_save_without_unlock']=True
+    flags[prefix+'_contributions_leave_fee_locked']=window.evaluate_js(document+".getElementById('eventFinanceFee').readOnly")
+    return flags
+
+
 def mobile_finance_smoke_test(host,action,wait_for):
     """Exercise the phone template and login on temporary, loopback-only data."""
     assert host.testing
@@ -1553,6 +1573,7 @@ def mobile_finance_smoke_test(host,action,wait_for):
         flags=dict(mobile_finance_tab=True)
         flags['mobile_finance_has_no_online_verification']=window.evaluate_js("!document.getElementById('eventFinanceVerifyWebsite')&&!document.querySelector('[data-transfer]')")
         flags['mobile_finance_420px_layout']=window.evaluate_js("innerWidth===420&&document.getElementById('eventFinancePanel').getBoundingClientRect().right<=innerWidth+1")
+        flags.update(contribution_edit_smoke_test(host,'document',action,wait_for,'mobile'))
         action("document.getElementById('eventFinanceUnlock').click()","document.getElementById('eventFinanceUnlockDialog').open")
         action("document.getElementById('eventFinancePassword').value='SyntheticFinancePass!';document.getElementById('eventFinanceUnlockForm').requestSubmit()",
                "!document.getElementById('eventFinanceFee').readOnly")
@@ -1564,8 +1585,9 @@ def mobile_finance_smoke_test(host,action,wait_for):
             flags['mobile_finance_saves_local_fee']=core.get_db().execute('SELECT fee_cents FROM offline_event_finance WHERE event_key=?',(core.event_current()['key'],)).fetchone()[0]==30075
         action("(()=>{const field=document.getElementById('eventFinanceFee');field.value="+json.dumps(original)+";field.dispatchEvent(new Event('input'));document.getElementById('eventFinanceFeeForm').requestSubmit();})()",
                "document.getElementById('eventFinanceStatus').textContent.includes('Registration amount saved')&&!document.getElementById('eventFinanceFee').readOnly")
-        action("document.getElementById('eventFinanceLock').click()","document.getElementById('eventFinanceFee').readOnly")
+        action("document.getElementById('eventFinanceLock').click()","document.getElementById('eventFinanceFee').readOnly&&[...document.querySelectorAll('#eventFinanceChurchRows input')].every(input=>!input.readOnly)")
         flags['mobile_finance_relocks']=True
+        flags['mobile_finance_fee_lock_preserves_contributions']=True
         return flags
     finally:
         try:
@@ -1900,7 +1922,8 @@ def desktop_smoke_test(host,report):
             host.core.get_db().commit()
         action("document.getElementById('adminFrame').contentDocument.getElementById('eventFinanceTab').click()",
                "document.getElementById('adminFrame').contentDocument.querySelectorAll('#eventFinanceChurchRows input').length===2")
-        result['finance_tab_and_readonly_inputs']=window.evaluate_js("(()=>{const d=document.getElementById('adminFrame').contentDocument;return !d.getElementById('eventFinancePanel').hidden&&d.querySelector('.event-roster-wrap').hidden&&d.querySelector('.event-bulk-print').hidden&&d.getElementById('eventFinanceFee').readOnly&&d.getElementById('eventFinanceSaveFee').disabled&&d.getElementById('eventFinancePaid').textContent==='2 / 2';})()")
+        result['finance_tab_and_readonly_fee']=window.evaluate_js("(()=>{const d=document.getElementById('adminFrame').contentDocument;return !d.getElementById('eventFinancePanel').hidden&&d.querySelector('.event-roster-wrap').hidden&&d.querySelector('.event-bulk-print').hidden&&d.getElementById('eventFinanceFee').readOnly&&d.getElementById('eventFinanceSaveFee').disabled&&d.getElementById('eventFinancePaid').textContent==='2 / 2';})()")
+        result.update(contribution_edit_smoke_test(host,"document.getElementById('adminFrame').contentDocument",action,wait_for,'desktop'))
         action("document.getElementById('adminFrame').contentDocument.getElementById('eventFinanceUnlock').click()",
                "document.getElementById('adminFrame').contentDocument.getElementById('eventFinanceUnlockDialog').open")
         action("(()=>{const d=document.getElementById('adminFrame').contentDocument;d.getElementById('eventFinancePassword').value='Wrong synthetic password';d.getElementById('eventFinanceUnlockForm').requestSubmit();})()",
@@ -1931,8 +1954,8 @@ def desktop_smoke_test(host,report):
             if not tasks[0].Wait(10000):raise RuntimeError('Finance preview capture timed out.')
             image=Path(host.capture);image.with_name(image.stem+'-finance'+image.suffix).write_bytes(bytes(stream.ToArray()));stream.Dispose()
         action("document.getElementById('adminFrame').contentDocument.getElementById('eventFinanceLock').click()",
-               "document.getElementById('adminFrame').contentDocument.getElementById('eventFinanceFee').readOnly")
-        result['finance_lock_disables_editing']=window.evaluate_js("[...document.getElementById('adminFrame').contentDocument.querySelectorAll('#eventFinanceChurchRows input')].every(input=>input.readOnly)")
+               "(()=>{const d=document.getElementById('adminFrame').contentDocument;return d.getElementById('eventFinanceFee').readOnly&&[...d.querySelectorAll('#eventFinanceChurchRows input')].every(input=>!input.readOnly);})()")
+        result['finance_fee_lock_keeps_contributions_editable']=window.evaluate_js("[...document.getElementById('adminFrame').contentDocument.querySelectorAll('#eventFinanceChurchRows input')].every(input=>!input.readOnly)")
         action("document.querySelector('[data-page=updates]').click()","!document.getElementById('updatesPage').hidden")
         result['app_updates_manual_only']=not update_requests
         result['app_update_current_version']=window.evaluate_js("document.getElementById('appCurrentVersion').textContent==="+json.dumps(APP_VERSION))

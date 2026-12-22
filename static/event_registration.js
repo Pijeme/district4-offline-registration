@@ -352,11 +352,11 @@
     function controls() {
       const unlocked=!!model?.unlocked;
       fee.readOnly=!unlocked||busy;
-      churchRows.querySelectorAll('input').forEach(input=>input.readOnly=!unlocked||busy);
+      churchRows.querySelectorAll('input').forEach(input=>input.readOnly=!model||busy);
       $('eventFinanceUnlock').hidden=unlocked;$('eventFinanceUnlock').disabled=busy||!model;
       $('eventFinanceLock').hidden=!unlocked;$('eventFinanceLock').disabled=busy;
       $('eventFinanceSaveFee').disabled=!unlocked||busy||!feeDirty||cents(fee.value)===null;
-      $('eventFinanceSaveChurches').disabled=!unlocked||busy||!drafts.size||[...drafts.values()].some(item=>item.invalid);
+      $('eventFinanceSaveChurches').disabled=!model||busy||!drafts.size||[...drafts.values()].some(item=>item.invalid);
       $('eventFinanceSaveChurches').textContent='Save contributions'+(drafts.size?' ('+drafts.size+')':'');
       $('eventFinancePDF').setAttribute('aria-disabled',String(!model||feeDirty||!!drafts.size));
     }
@@ -406,7 +406,7 @@
       }
       filterChurches();totals();
       clearTimeout(lockTimer);
-      if(model.unlocked)lockTimer=setTimeout(()=>{model.unlocked=false;controls();status.textContent='Finance editing locked. Unlock again to save changes.';},Math.max(1,model.unlock_seconds||900)*1000);
+      if(model.unlocked)lockTimer=setTimeout(()=>{model.unlocked=false;controls();status.textContent='Registration amount locked. Church contributions are still editable.';},Math.max(1,model.unlock_seconds||900)*1000);
     }
     refreshFinance=async()=>{
       if(busy||loading){reload=true;return;}
@@ -417,7 +417,7 @@
         const result=await response.json();
         if(expected!==generation){reload=true;return;}
         model=result;render();
-        if(!status.textContent || status.textContent==='Open Finance to load saved amounts.')status.textContent=model.unlocked?'Finance editing is unlocked.':'Finance editing is locked. Use the website event-admin password to change amounts.';
+        if(!status.textContent || status.textContent==='Open Finance to load saved amounts.')status.textContent=model.unlocked?'Church contributions and registration amount are ready to edit.':'Church contributions are ready to edit. Unlock registration amount only if you need to change the per-delegate fee.';
       }catch(failure){status.textContent=failure.message;}
       finally {loading=false;if(reload&&!busy){reload=false;refreshFinance();}}
     };
@@ -432,7 +432,7 @@
       finally {busy=false;await refreshFinance();controls();}
     });
     $('eventFinanceSaveChurches').addEventListener('click',async()=>{
-      if(busy||!model?.unlocked||!drafts.size)return;
+      if(busy||!model||!drafts.size)return;
       busy=true;generation++;controls();
       try {const changes=[...drafts.values()].map(({key,amount,revision})=>({key,amount,revision}));await post(financePanel.dataset.url+'/contributions',data({changes:JSON.stringify(changes)}));drafts.clear();status.textContent='Church contributions saved.';}
       catch(failure){failed(failure);}
@@ -449,13 +449,13 @@
       busy=true;generation++;$('eventFinanceUnlockSubmit').disabled=true;controls();error('eventFinanceUnlockError','');
       try {
         await post(financePanel.dataset.url+'/unlock',data({password:$('eventFinancePassword').value,verify_website:$('eventFinanceVerifyWebsite')?.checked?'yes':'no'}));
-        unlockDialog.close();status.textContent='Finance editing unlocked for 15 minutes.';
+        unlockDialog.close();status.textContent='Registration amount unlocked for 15 minutes. Church contributions are ready to edit.';
       }catch(failure){error('eventFinanceUnlockError',failure.message);if(failure.code==='VERIFY_WEBSITE'&&$('eventFinanceVerifyWebsite'))$('eventFinanceVerifyWebsite').checked=true;}
       finally {$('eventFinancePassword').value='';busy=false;$('eventFinanceUnlockSubmit').disabled=false;await refreshFinance();controls();}
     });
     $('eventFinanceLock').addEventListener('click',async()=>{
       if(busy)return;busy=true;generation++;controls();
-      try {await post(financePanel.dataset.url+'/lock',data({}));status.textContent='Finance editing locked.';}
+      try {await post(financePanel.dataset.url+'/lock',data({}));status.textContent='Registration amount locked. Church contributions are still editable.';}
       catch(failure){failed(failure);}
       finally {busy=false;await refreshFinance();controls();}
     });

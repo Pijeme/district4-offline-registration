@@ -1,5 +1,22 @@
 # Validation — 22 December 2026
 
+## Version 0.3.14 direct church contribution entry
+
+- All 120 temporary-data tests pass. Church contribution saves work after Admin
+  sign-in without the extra Finance unlock or a cached website password, on the
+  laptop and remote phones. Admin, CSRF, origin and current-event checks remain
+  enforced, along with exact money validation and conflicting-edit protection.
+- Source and packaged browser walkthroughs save and restore synthetic church
+  amounts before unlocking the registration fee on desktop and 420px mobile
+  layouts. Contribution fields remain editable after the fee is locked again;
+  the registration amount retains its password unlock and expiry.
+- Packaged code and UI match source. Runtime data and private certificates are
+  excluded, and both website integration copies remain identical. Isolated
+  fresh install, full/update-only upgrade, self-test and uninstall pass without
+  replacing the live application or its records.
+- Version 0.3.14 is distributed as an update installer only. Connected phones
+  should refresh Admin after the laptop installs and restarts the update.
+
 ## Version 0.3.13 raffle coupon handovers and mobile Finance
 
 - All 118 temporary-data tests pass. Coupon tests cover the confirmed attendee

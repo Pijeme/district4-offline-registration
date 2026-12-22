@@ -5,6 +5,10 @@ and installers, publish the matching source and stable update, then let the user
 choose Check for updates, Download update, and Install and restart. Do not replace
 the installed desktop app directly unless the user separately asks for that.
 Publishing tested updates for requested work is authorized by this workflow.
+For future releases, upload only **IOWO-Offline-Registration-Update.exe**.
+The user explicitly requested update-only uploads on 22 December 2026. Do not
+upload the full installation/setup installer unless the user explicitly asks for
+it. Local full-installer builds may still be used for isolated validation.
 
 The installed application's **App updates** page reads only the latest stable
 public GitHub Release in `Pijeme/district4-offline-registration`. A Git push alone
@@ -42,9 +46,10 @@ records, website authorization and setup choices stay in the separate data folde
    tagged exactly `v<APP_VERSION>` and upload **IOWO-Offline-Registration-Update.exe**
    from `dist`, keeping that asset name unchanged. This smaller package requires
    an existing installed application and reuses its Microsoft runtime.
-4. Also upload `IOWO Offline Registration Setup <version>.exe` for first-time
-   installations. It contains the Microsoft offline runtime. Both packages use
-   only allowlisted application payloads and exclude runtime records/settings.
+4. Upload only the update package for normal releases. Do not upload
+   `IOWO Offline Registration Setup <version>.exe` unless explicitly requested.
+   Both locally built packages use only allowlisted application payloads and
+   exclude runtime records/settings.
 5. Write clear release notes, publish the release as stable, and verify GitHub's
    asset metadata supplies `digest: sha256:...` matching `build/installer-build.json`.
    Never relabel an older installer as a newer version. If the digest is missing,

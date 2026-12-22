@@ -5,6 +5,7 @@
 - Keep the existing manual printing and physical-print/release confirmation workflow. Do not add automatic printing or meal scanning.
 - Reuse the existing registration and ID renderer. Prefer related changes in the Python file that already owns the feature.
 - Keep runtime data outside the installation directory, never package live attendee records, credentials, certificates, or databases.
+- Publish update installers only for normal releases. Do not upload the full installation/setup installer unless the user explicitly asks for it; local builds for isolated installer validation are allowed.
 - The website integration lives in `registration_sync.py`; keep its deployment copy identical to the companion copy.
 - Test registration ownership, concurrent numbering, image integrity, transfer retries, conflicts and recovery with temporary data only.
 
