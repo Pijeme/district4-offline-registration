@@ -25,7 +25,7 @@ Then use `Install.cmd`, or run `Run from source.cmd` to develop without building
 Microsoft WebView2 Runtime must be installed on the laptop.
 
 To send the software to another Windows 10/11 x64 laptop, share just
-**`dist\IOWO Offline Registration Setup 0.3.12.exe`**. This setup wizard installs the
+**`dist\IOWO Offline Registration Setup 0.3.13.exe`**. This setup wizard installs the
 application, Desktop and Start Menu shortcuts, and Windows Apps uninstall support.
 It includes Microsoft's offline WebView2 installer and installs the runtime only
 if missing. Python and a separate runtime download are not needed. No attendee
@@ -34,7 +34,7 @@ The recipient creates their own software password and signs into the website's
 event-admin account for the first event download; that step needs internet access.
 
 - **Run immediately:** open `Start IOWO Offline Registration.cmd` or
-  `dist\IOWO Offline Registration 0.3.12.exe`.
+  `dist\IOWO Offline Registration 0.3.13.exe`.
 - **Install for your Windows user:** double-click `Install.cmd`. It copies the
   executable into your user Programs folder and creates Desktop/Start Menu
   shortcuts. Administrator installation rights and a separate Python installation
@@ -257,7 +257,7 @@ printing keeps its existing manual dialog workflow. Downloads, sending a print j
 and sharing never confirm physical printing. Release still requires payment,
 physical-print confirmation and an explicit handover confirmation.
 
-## Mobile Scan to release
+## Church filtering
 
 In version 0.3.12, choosing **Sort by → Church name** also shows a **Church**
 dropdown beside **Area**. Choose an area to narrow its church choices, then a
@@ -267,12 +267,24 @@ Choose **All churches** to clear it. Choosing another sort hides and clears the
 church filter. Live roster updates retain a selected church, including when it
 has no matching attendees, so a pending action never silently expands its scope.
 
-Version 0.3.11 adds **Scan to release** in Admin, available to signed-in workers on
-phones connected to the laptop. Open **Admin → Show actions → Release only →
-Scan to release**, then choose **Start scan to approve release** and allow the
-rear camera. Scan the QR on the physical ID as you hand it to its owner. That
-deliberate scan is the handover approval: the laptop immediately saves Released
-and the attendee lists update. Choose **Scan next ID** for the next handover.
+## Mobile ID and raffle coupon release
+
+Version 0.3.13 adds separate **ID release** and **Raffle coupon** options after a
+scan. Signed-in workers on phones connected to the laptop open **Admin → Show
+actions → Release only → Scan to release**, choose **Start QR scan**, and allow
+the rear camera. Scanning checks the attendee without recording a handover.
+Check the name and number, then use the appropriate button to confirm each
+physical handover. Both actions can be completed from the same scan; choose
+**Scan next ID** for the next attendee.
+
+The coupon quantity is calculated from the attendee number: **1–100: 3 coupons;
+101–300: 2 coupons; 301 onward: 1 coupon**. The screen shows how many to give.
+ID and coupon statuses are separate. A repeat scan shows what was already
+released and disables that handover; simultaneous workers cannot record a second
+coupon issue. Saved coupon quantities stay fixed even if the attendee number is
+later corrected. Coupon receipts and their audit trail are retained in laptop
+backups and recovery. Website transfers preserve these local receipts but do not
+exchange coupon claims with the website. Coupons are handed out manually.
 
 Existing ID ticket QRs work; cards do not need reprinting. The reader is bundled
 locally with its Apache-2.0 license in `static/vendor`, so scanning does not need
@@ -280,13 +292,23 @@ internet or open the website printed in the QR. The registration page must use
 the laptop's secure HTTPS address with camera permission; use **Connect phones →
 Connection help** on the laptop if the browser needs its certificate trusted.
 
-Payment and physical printing must already be confirmed. Unknown, deleted,
-unfinished and other-event tickets are rejected. A repeated scan reports Already
-released without changing the saved release again. Closing or hiding the scanner
+Payment and physical printing must already be confirmed for either handover.
+Unknown, deleted, unfinished and other-event tickets are rejected. A repeated
+scan does not issue more coupons or change a saved release again. Closing or hiding the scanner
 stops the camera. Connection failures never automatically retry a release; check
 the attendee list before a deliberate retry. Website upload remains a separate
 manual action by the laptop administrator. The existing list-based release and
 undo controls remain available.
+
+## Finance on remote mobile Admin
+
+Version 0.3.13 makes **Finance** available to signed-in mobile admins on the same
+laptop connection. Read totals, unlock with the website password already verified
+on the laptop, save registration fees and church contributions, and download the
+PDF. Mobile and laptop edits use the same records and reject conflicting saves.
+Editing still relocks after 15 minutes or with **Lock editing**. If the password
+needs online verification, the laptop administrator must perform that explicit
+step on the laptop. Website upload/download controls remain laptop-only.
 
 ## Manual website synchronization
 

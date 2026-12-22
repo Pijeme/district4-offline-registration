@@ -36,7 +36,7 @@ from PIL import Image, ImageTk
 
 ROOT = Path(getattr(sys, '_MEIPASS', Path(__file__).resolve().parent))
 TITLE = 'IOWO District 4 · Offline Registration'
-APP_VERSION='0.3.12'
+APP_VERSION='0.3.13'
 
 
 def acquire_application_lock(path):
@@ -1485,23 +1485,35 @@ def release_scan_smoke_test(host,action,wait_for):
         flags['release_scanner_late_permission_releases_camera']=window.evaluate_js(document+'.defaultView.releaseScanTest.calls===0')
         with host.core.app.app_context():
             host.core.get_db().execute("UPDATE event_attendees SET released=0,revision=revision+1 WHERE key=?",('1'*32,))
+            host.core.get_db().execute('DELETE FROM offline_raffle_releases WHERE ticket_key=?',('1'*32,))
             host.core.get_db().commit()
         action(document+".getElementById('eventScanRelease').click();"+document+".defaultView.releaseScanTest.mode='valid';"+document+".defaultView.releaseScanTest.reject=true;"+document+".getElementById('eventReleaseScanStart').click()",
-               document+".getElementById('eventReleaseScanStatus').textContent.includes('Release was not confirmed')")
+               document+".getElementById('eventReleaseScanStatus').textContent.includes('No handover was confirmed')")
         time.sleep(.4)
         with host.core.app.app_context():
             unchanged=host.core.get_db().execute('SELECT released FROM event_attendees WHERE key=?',('1'*32,)).fetchone()[0]==0
         flags['release_scanner_network_failure_never_retries']=unchanged and window.evaluate_js(document+'.defaultView.releaseScanTest.calls===1')
         action(document+".defaultView.releaseScanTest.reject=false;"+document+".getElementById('eventReleaseScanStart').click()",
+               document+".getElementById('eventReleaseScanStatus').textContent.includes('Choose ID release')")
+        with host.core.app.app_context():
+            flags['release_scanner_lookup_does_not_release']=host.core.get_db().execute('SELECT released FROM event_attendees WHERE key=?',('1'*32,)).fetchone()[0]==0
+        flags['release_scanner_shows_coupon_quantity']=window.evaluate_js(document+".getElementById('eventReleaseScanQuantity').textContent==='3 raffle coupons'&&!"+document+".getElementById('eventReleaseScanID').disabled&&!"+document+".getElementById('eventReleaseScanCoupon').disabled")
+        action(document+".getElementById('eventReleaseScanID').click()",
                document+".getElementById('eventReleaseScanStatus').textContent.includes('handover saved')")
-        flags['release_scanner_decodes_printed_id_and_approves']=window.evaluate_js(document+".getElementById('eventReleaseScanName').textContent==='PRINT TEST 1'&&!"+document+".getElementById('eventConfirmDialog').open")
+        flags['release_scanner_explicit_id_handover']=window.evaluate_js(document+".getElementById('eventReleaseScanID').disabled&&!"+document+".getElementById('eventReleaseScanCoupon').disabled")
         with host.core.app.app_context():
             revision=host.core.get_db().execute('SELECT revision FROM event_attendees WHERE key=?',('1'*32,)).fetchone()[0]
+        action(document+".getElementById('eventReleaseScanCoupon').click()",
+               document+".getElementById('eventReleaseScanStatus').textContent.includes('Raffle coupons released: 3')")
+        with host.core.app.app_context():
+            receipt=host.core.get_db().execute('SELECT quantity FROM offline_raffle_releases WHERE ticket_key=?',('1'*32,)).fetchone()
+            flags['release_scanner_separate_coupon_handover']=receipt['quantity']==3 and host.core.get_db().execute('SELECT revision FROM event_attendees WHERE key=?',('1'*32,)).fetchone()[0]==revision
         action(document+".getElementById('eventReleaseScanStart').click()",
-               document+".getElementById('eventReleaseScanStatus').textContent.includes('Already released')")
+               document+".getElementById('eventReleaseScanStatus').textContent.includes('already released')")
         with host.core.app.app_context():
             flags['release_scanner_duplicate_is_idempotent']=host.core.get_db().execute('SELECT revision FROM event_attendees WHERE key=?',('1'*32,)).fetchone()[0]==revision
-        flags['release_scanner_one_post_per_scan']=window.evaluate_js(document+'.defaultView.releaseScanTest.calls===3')
+        flags['release_scanner_repeat_disables_both_handovers']=window.evaluate_js(document+".getElementById('eventReleaseScanID').disabled&&"+document+".getElementById('eventReleaseScanCoupon').disabled")
+        flags['release_scanner_one_lookup_per_scan_and_explicit_handovers']=window.evaluate_js(document+'.defaultView.releaseScanTest.calls===5')
         action(document+".getElementById('eventReleaseScannerClose').click()",
                document+".querySelector('[data-key=\"11111111111111111111111111111111\"]').dataset.released==='1'")
         return flags
@@ -1515,6 +1527,54 @@ def release_scan_smoke_test(host,action,wait_for):
         window.evaluate_js('''(()=>{const d=document.getElementById('adminFrame').contentDocument,w=d.defaultView,t=w.releaseScanTest;
           d.getElementById('eventReleaseScanner').close();w.fetch=t.fetch;w.navigator.mediaDevices.getUserMedia=t.media;
           t.streams.forEach(stream=>stream.getTracks().forEach(track=>track.stop()));delete w.releaseScanTest;})()''')
+
+
+def mobile_finance_smoke_test(host,action,wait_for):
+    """Exercise the phone template and login on temporary, loopback-only data."""
+    assert host.testing
+    from System import Action
+    core=host.core;window=host.window
+    secure=core.app.config['SESSION_COOKIE_SECURE']
+    core.app.config['SESSION_COOKIE_SECURE']=False
+    server=start_server(core.app,'127.0.0.1',0)
+    mobile_url='http://127.0.0.1:'+str(server.socket.getsockname()[1])+'/event-registration?tab=admin'
+    def emulation(method,parameters):
+        tasks=[]
+        window.native.Invoke(Action(lambda:tasks.append(window.native.webview.CoreWebView2.CallDevToolsProtocolMethodAsync(method,json.dumps(parameters)))))
+        if not tasks[0].Wait(10000):raise RuntimeError('Mobile viewport emulation timed out.')
+    try:
+        emulation('Emulation.setDeviceMetricsOverride',dict(width=420,height=820,deviceScaleFactor=1,mobile=True))
+        window.load_url(mobile_url)
+        wait_for("document.readyState==='complete'&&!!document.querySelector('.event-login form')")
+        action("(()=>{const form=document.querySelector('.event-login form');form.querySelector('[name=password]').value='Abcdef';form.requestSubmit();})()",
+               "document.readyState==='complete'&&!!document.getElementById('eventFinanceTab')")
+        action("document.getElementById('eventFinanceTab').click()",
+               "!document.getElementById('eventFinancePanel').hidden&&!document.getElementById('eventFinanceUnlock').disabled")
+        flags=dict(mobile_finance_tab=True)
+        flags['mobile_finance_has_no_online_verification']=window.evaluate_js("!document.getElementById('eventFinanceVerifyWebsite')&&!document.querySelector('[data-transfer]')")
+        flags['mobile_finance_420px_layout']=window.evaluate_js("innerWidth===420&&document.getElementById('eventFinancePanel').getBoundingClientRect().right<=innerWidth+1")
+        action("document.getElementById('eventFinanceUnlock').click()","document.getElementById('eventFinanceUnlockDialog').open")
+        action("document.getElementById('eventFinancePassword').value='SyntheticFinancePass!';document.getElementById('eventFinanceUnlockForm').requestSubmit()",
+               "!document.getElementById('eventFinanceFee').readOnly")
+        flags['mobile_finance_offline_unlock']=True
+        original=window.evaluate_js("document.getElementById('eventFinanceFee').value")
+        action("(()=>{const field=document.getElementById('eventFinanceFee');field.value='300.75';field.dispatchEvent(new Event('input'));document.getElementById('eventFinanceFeeForm').requestSubmit();})()",
+               "document.getElementById('eventFinanceStatus').textContent.includes('Registration amount saved')&&!document.getElementById('eventFinanceFee').readOnly")
+        with core.app.app_context():
+            flags['mobile_finance_saves_local_fee']=core.get_db().execute('SELECT fee_cents FROM offline_event_finance WHERE event_key=?',(core.event_current()['key'],)).fetchone()[0]==30075
+        action("(()=>{const field=document.getElementById('eventFinanceFee');field.value="+json.dumps(original)+";field.dispatchEvent(new Event('input'));document.getElementById('eventFinanceFeeForm').requestSubmit();})()",
+               "document.getElementById('eventFinanceStatus').textContent.includes('Registration amount saved')&&!document.getElementById('eventFinanceFee').readOnly")
+        action("document.getElementById('eventFinanceLock').click()","document.getElementById('eventFinanceFee').readOnly")
+        flags['mobile_finance_relocks']=True
+        return flags
+    finally:
+        try:
+            emulation('Emulation.clearDeviceMetricsOverride',{})
+            window.load_url(host.url)
+            wait_for("document.readyState==='complete'&&!!document.getElementById('workspace')&&!document.getElementById('workspace').hidden")
+        finally:
+            core.app.config['SESSION_COOKIE_SECURE']=secure
+            server.stop()
 
 
 def desktop_smoke_test(host,report):
@@ -1892,6 +1952,7 @@ def desktop_smoke_test(host,report):
         result['software_lock']=True
         action("document.getElementById('loginPassword').value='Abcdef';document.getElementById('loginForm').requestSubmit()","!document.getElementById('workspace').hidden")
         result['setup_progress_remembered']=host.core.load_settings()['desktop_setup']==remembered_setup
+        result.update(mobile_finance_smoke_test(host,action,wait_for))
         result['renderer']=str(window.gui.renderer)
         result['ok']=all(value for key,value in result.items() if key not in ('ok','external_browser_calls','renderer')) and result['external_browser_calls']==0
     except Exception as exc:

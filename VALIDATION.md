@@ -1,5 +1,30 @@
 # Validation — 22 December 2026
 
+## Version 0.3.13 raffle coupon handovers and mobile Finance
+
+- All 118 temporary-data tests pass. Coupon tests cover the confirmed attendee
+  ranges (#1–100: 3; #101–300: 2; #301 onward: 1), boundary values, separate ID
+  status, CSRF/admin/active-event checks, eligibility, stale previews, server-side
+  quantity enforcement, six concurrent workers, repeated scans, schema upgrade,
+  website record updates and backup/restore without reissuing coupons.
+- A local receipt keyed by the original ticket UUID fixes the issued quantity,
+  attendee number and time. Issuance records its audit entry atomically. Coupon
+  claims do not change attendee identity, creation timestamps, ID status or shared
+  website fields. The two registration_sync.py copies remain identical.
+- Source and packaged browser walkthroughs decode a rendered ID with a synthetic
+  camera, show both choices and the quantity, require a separate button for each
+  handover, and disable completed handovers on rescanning. Camera cleanup and
+  connection failure without automatic retry remain covered.
+- Mobile Finance endpoint and browser tests pass: 420px phone layout, local
+  Admin login, cached-password unlock, fee/contribution saves, PDF export,
+  relocking and existing conflict checks. Online password verification and
+  website transfers remain blocked for remote phones and available only through
+  explicit laptop-administrator actions.
+- Packaged code/templates/scripts match source; runtime records, credentials
+  and laptop certificates are excluded. Isolated fresh install, full/update-only
+  upgrade, self-test and uninstall pass without changing the live installation.
+  Actual phone cameras and the event network remain equipment checks.
+
 ## Version 0.3.12 Church dropdown beside Area
 
 - All 108 temporary-data regression tests pass. The source and packaged desktop

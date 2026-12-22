@@ -13,7 +13,7 @@ SetCompressorDictSize 32
   !error "Build with Build-Installer.ps1 so PROJECT_ROOT is explicit."
 !endif
 !ifndef APP_VERSION
-  !define APP_VERSION "0.3.12"
+  !define APP_VERSION "0.3.13"
 !endif
 !define APP_EXE "IOWO Offline Registration ${APP_VERSION}.exe"
 !define WEBVIEW_KEY "Software\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"

@@ -3,7 +3,7 @@
 {% from '_website_transfers.html' import download, upload %}
 {% block title %}Event Registration · District 4{% endblock %}
 {% block content %}
-<link rel="stylesheet" href="{{ url_for('static',filename='event_registration.css',v='17') }}">
+<link rel="stylesheet" href="{{ url_for('static',filename='event_registration.css',v='18') }}">
 <div class="event-shell" data-csrf="{{ csrf }}" data-view="{{ view }}" data-mode="all"
      data-admin="{{ '1' if tab=='admin' and admin else '0' }}" data-event-id="{{ event.id if event else '' }}" data-print-prepare-url="{{ url_for('event_print_prepare') if admin else '' }}"
      data-live-url="{{ url_for('event_progress',event=event.id,admin=1 if tab=='admin' and admin else 0,list=1 if tab in ('attendees','admin') else 0) if event and view in ('main','release') and (tab!='admin' or admin) else '' }}">
@@ -116,13 +116,13 @@
     <div class="event-processing-tabs" role="tablist" aria-label="Delegate processing">
       <button class="active" id="eventProcessingTab" role="tab" aria-selected="true" data-stage="processing">For Processing <span id="eventProcessingCount">{{ attendees|length - completed_count }}</span></button>
       <button id="eventCompletedTab" role="tab" aria-selected="false" data-stage="completed">Completed Delegates <span id="eventCompletedCount">{{ completed_count }}</span></button>
-      {% if desktop %}<button id="eventFinanceTab" role="tab" aria-selected="false" data-stage="finance" aria-controls="eventFinancePanel">Finance</button>{% endif %}
+      <button id="eventFinanceTab" role="tab" aria-selected="false" data-stage="finance" aria-controls="eventFinancePanel">Finance</button>
     </div>
     <section id="eventCompletedSummary" class="event-panel" hidden>
       <div class="event-summary-grid"><div><span>Total registrations</span><strong id="eventTotalRegistered">{{ attendees|length }}</strong></div><div><span>Completed delegates</span><strong id="eventTotalCompleted">{{ completed_count }}</strong></div><div><span>Highest completed area</span><strong id="eventLeadingArea">No completed delegates yet</strong></div></div>
       <h2>Delegates by area</h2><p class="event-help">Totals cover this event. Completed means payment, physical printing and physical ID release are all confirmed.</p><table class="event-area-summary"><thead><tr><th>Area</th><th>Registered</th><th>Completed</th></tr></thead><tbody id="eventAreaSummaryRows"></tbody></table>
     </section>
-    {% if desktop %}
+    {% if admin %}
     <section id="eventFinancePanel" class="event-panel event-finance-panel" data-url="{{ url_for('event_finance') }}" hidden>
       <div class="event-heading"><div><h2>Finance</h2><p class="event-help">Registration fees and church contributions for this event.</p></div><div class="event-actions"><button class="event-btn secondary" id="eventFinanceRefresh" type="button">Refresh</button><a class="event-btn secondary" id="eventFinancePDF" href="{{ url_for('event_finance_pdf') }}" download>Download PDF</a><button class="event-btn" id="eventFinanceUnlock" type="button">Unlock editing</button><button class="event-btn secondary" id="eventFinanceLock" type="button" hidden>Lock editing</button></div></div>
       <p id="eventFinanceStatus" class="event-help" role="status" aria-live="polite">Open Finance to load saved amounts.</p>
@@ -143,7 +143,7 @@
       </section>
       <p class="event-help">The PDF uses saved amounts. Registration receipts and church contributions are shown separately, then combined.</p>
     </section>
-    <dialog id="eventFinanceUnlockDialog" class="event-dialog"><div class="event-heading"><h2>Unlock Finance</h2><button class="event-close" id="eventFinanceUnlockClose" type="button" aria-label="Close">×</button></div><form id="eventFinanceUnlockForm"><label>Website event-admin password<input id="eventFinancePassword" type="password" autocomplete="current-password" maxlength="256" required></label><label class="event-finance-verify"><input id="eventFinanceVerifyWebsite" type="checkbox">Verify with website now (internet required)</label><p class="event-help">Verify once before using this password offline. Editing unlocks for 15 minutes. Only this verification action contacts the website.</p><button class="event-btn" id="eventFinanceUnlockSubmit" type="submit">Unlock editing</button><p id="eventFinanceUnlockError" class="event-error" role="alert" hidden></p></form></dialog>
+    <dialog id="eventFinanceUnlockDialog" class="event-dialog"><div class="event-heading"><h2>Unlock Finance</h2><button class="event-close" id="eventFinanceUnlockClose" type="button" aria-label="Close">×</button></div><form id="eventFinanceUnlockForm"><label>Website event-admin password<input id="eventFinancePassword" type="password" autocomplete="current-password" maxlength="256" required></label>{% if desktop %}<label class="event-finance-verify"><input id="eventFinanceVerifyWebsite" type="checkbox">Verify with website now (internet required)</label><p class="event-help">Verify once before using this password offline. Only this verification action contacts the website.</p>{% else %}<p class="event-help">Use the website password already verified on the laptop. Ask the laptop administrator to verify it there if needed.</p>{% endif %}<p class="event-help">Finance editing unlocks for 15 minutes.</p><button class="event-btn" id="eventFinanceUnlockSubmit" type="submit">Unlock editing</button><p id="eventFinanceUnlockError" class="event-error" role="alert" hidden></p></form></dialog>
     {% endif %}
     <p class="event-printer-hint" data-printer-first-use data-feature="print" hidden>Printer setup is awaiting a successful print. Choose your printer and quality/paper settings, then print the selected IDs. If printing fails or is cancelled, retry. Setup stays pending until you confirm a physical ID printed successfully.</p>
     <div class="event-bulk-print event-actions">
@@ -254,18 +254,22 @@
   {% endif %}
   {% if admin and view=='main' and tab=='admin' and event %}
   <dialog id="eventReleaseScanner" class="event-dialog event-release-scanner" aria-labelledby="eventReleaseScannerTitle" data-url="{{ url_for('event_release_scan') }}" data-event-key="{{ event.key }}">
-    <div class="event-heading"><h2 id="eventReleaseScannerTitle">Scan to release ID</h2><button class="event-close" id="eventReleaseScannerClose" type="button" aria-label="Close release scanner">&times;</button></div>
-    <p>Scan the ID QR as you hand the physical card to its owner. <strong>A successful scan approves release immediately.</strong> Payment and physical printing must already be confirmed.</p>
+    <div class="event-heading"><h2 id="eventReleaseScannerTitle">ID and raffle coupon release</h2><button class="event-close" id="eventReleaseScannerClose" type="button" aria-label="Close release scanner">&times;</button></div>
+    <p>Scan the ID QR, check the attendee, then choose what to release. <strong>Hand over the physical items before confirming.</strong> Payment and physical printing must already be confirmed.</p>
     <video id="eventReleaseVideo" autoplay muted playsinline hidden aria-label="ID QR camera preview"></video>
-    <p id="eventReleaseScanStatus" role="status" aria-live="polite">Ready. Start the camera when handing over an ID.</p>
-    <section id="eventReleaseScanResult" class="event-scan-result" hidden aria-label="Release result"><strong id="eventReleaseScanName"></strong><p id="eventReleaseScanDetails"></p></section>
-    <div class="event-actions"><button class="event-btn" id="eventReleaseScanStart" type="button">Start scan to approve release</button><button class="event-btn secondary" id="eventReleaseScanStop" type="button" hidden>Stop camera</button></div>
+    <p id="eventReleaseScanStatus" role="status" aria-live="polite">Ready. Start the camera to look up an ID.</p>
+    <section id="eventReleaseScanResult" class="event-scan-result" hidden aria-label="Release options"><strong id="eventReleaseScanName"></strong><p id="eventReleaseScanDetails"></p>
+      <div class="event-release-options"><article><h3>ID release</h3><p id="eventReleaseScanIDStatus"></p><button class="event-btn" id="eventReleaseScanID" type="button" disabled>Release ID</button></article>
+      <article><h3>Raffle coupon</h3><p><strong id="eventReleaseScanQuantity"></strong></p><p id="eventReleaseScanCouponStatus"></p><button class="event-btn" id="eventReleaseScanCoupon" type="button" disabled>Release raffle coupons</button></article></div>
+      <p class="event-help">Attendee #1–100: 3 coupons · #101–300: 2 coupons · #301 onward: 1 coupon. ID and coupon handovers are recorded separately.</p>
+    </section>
+    <div class="event-actions"><button class="event-btn" id="eventReleaseScanStart" type="button">Start QR scan</button><button class="event-btn secondary" id="eventReleaseScanStop" type="button" hidden>Stop camera</button></div>
     <details><summary>Camera help</summary><p>Allow camera access and use the laptop's secure HTTPS registration address. If the camera is blocked, use Connect phones → Connection help on the laptop to trust its certificate. Stay connected to the same Wi-Fi even if it says “No internet”.</p></details>
   </dialog>
   {% endif %}
   <dialog id="eventConfirmDialog" class="event-dialog event-confirm-dialog"><h2>Change status?</h2><p id="eventConfirmMessage"></p><label id="eventConfirmPasswordLabel" hidden>Event admin password<input id="eventConfirmPassword" type="password" autocomplete="off" maxlength="256"></label><div class="event-actions"><button class="event-btn" id="eventConfirmYes">Yes, change status</button><button class="event-btn secondary" id="eventConfirmCancel">Cancel</button></div></dialog>
 </div>
 {% if admin and view=='main' and tab=='admin' and event %}<script src="{{ url_for('static',filename='vendor/jsqr-1.4.0.js') }}" defer></script>{% endif %}
-<script src="{{ url_for('static',filename='event_registration.js',v='26') }}" defer></script>
+<script src="{{ url_for('static',filename='event_registration.js',v='27') }}" defer></script>
 {% if desktop and admin and view=='main' and tab=='admin' %}<script src="{{ url_for('static',filename='offline.js') }}" defer></script>{% endif %}
 {% endblock %}

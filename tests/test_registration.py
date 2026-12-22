@@ -419,6 +419,139 @@ class ReleaseScanTests(RegistrationFixture):
             self.assertEqual(reader.status_code,200)
 
 
+class RaffleCouponTests(RegistrationFixture):
+    url=ReleaseScanTests.url
+    scan=ReleaseScanTests.scan
+
+    def give(self,person,client=None,**changes):
+        current=self.db_person(person['key'])
+        payload=dict(action='coupon',revision=current['revision'],quantity=core.raffle_coupon_quantity(current['number']))
+        payload.update(changes)
+        return self.scan(person['key'],client,**payload)
+
+    def test_coupon_tiers_include_all_confirmed_boundaries(self):
+        for number,quantity in ((1,3),(100,3),(101,2),(199,2),(200,2),(299,2),(300,2),(301,1),(1000,1)):
+            with self.subTest(number=number):
+                person=self.create_person(number=number,paid=1,physical_printed=1)
+                lookup=self.scan(person['key'],action='lookup',approve='')
+                self.assertEqual(lookup.status_code,200,lookup.text)
+                self.assertEqual(lookup.json['coupons']['quantity'],quantity)
+                self.assertFalse(lookup.json['coupons']['released'])
+                self.assertEqual(self.db_person(person['key'])['released'],0)
+        for invalid in (None,0,-1,'100'):
+            self.assertIsNone(core.raffle_coupon_quantity(invalid))
+
+    def test_id_and_coupon_handovers_are_independent_and_preserve_ticket_identity(self):
+        person=self.create_person(paid=1,physical_printed=1)
+        before=self.db_person(person['key'])
+        with patch.object(core,'website_request',side_effect=AssertionError('Coupon release must stay local')):
+            coupon=self.give(person)
+            self.assertEqual(coupon.status_code,200,coupon.text)
+            self.assertFalse(coupon.json['already_released'])
+            self.assertEqual(coupon.json['coupons']['quantity'],3)
+            self.assertTrue(coupon.json['coupons']['released'])
+            self.assertEqual(self.db_person(person['key']),before)
+            released=self.scan(person['key'])
+            self.assertEqual(released.json['attendee']['released'],1)
+            self.assertTrue(released.json['coupons']['released'])
+        second=self.create_person(number=200,paid=1,physical_printed=1)
+        self.assertFalse(self.scan(second['key']).json['coupons']['released'])
+        after_id=self.db_person(second['key'])
+        self.assertEqual(self.give(second).json['coupons']['quantity'],2)
+        self.assertEqual(self.db_person(second['key']),after_id)
+
+    def test_repeated_and_concurrent_coupon_claims_issue_only_once(self):
+        person=self.create_person(paid=1,physical_printed=1)
+        clients=[core.app.test_client() for _ in range(6)]
+        for client in clients:self.csrf(client,admin=True)
+        with ThreadPoolExecutor(max_workers=6) as workers:
+            results=list(workers.map(lambda client:self.give(person,client),clients))
+        self.assertEqual([r.status_code for r in results],[200]*6)
+        self.assertEqual(sum(not r.json['already_released'] for r in results),1)
+        with core.app.app_context():
+            receipt=dict(core.get_db().execute('SELECT * FROM offline_raffle_releases').fetchone())
+            self.assertEqual(receipt['quantity'],3)
+            self.assertEqual(receipt['ticket_key'],person['key'])
+            self.assertEqual(receipt['event_key'],EVENT)
+            self.assertEqual(core.get_db().execute("SELECT COUNT(*) FROM offline_activity WHERE action='raffle_coupon_release'").fetchone()[0],1)
+        self.assertTrue(self.give(person,quantity=999,revision=0).json['already_released'])
+
+    def test_coupon_quantity_and_stale_preview_cannot_override_server_rules(self):
+        person=self.create_person(paid=1,physical_printed=1)
+        self.assertEqual(self.give(person,quantity=999).status_code,409)
+        self.assertEqual(self.scan(person['key'],action='coupon',quantity=3).status_code,400)
+        self.assertEqual(self.give(person,approve='').status_code,400)
+        self.scan(person['key'])
+        self.assertEqual(self.give(person,revision=1).status_code,409)
+        with core.app.app_context():
+            core.get_db().execute('UPDATE event_attendees SET number=301,revision=revision+1 WHERE key=?',(person['key'],))
+            core.get_db().commit()
+        self.assertEqual(self.give(person,quantity=3).status_code,409)
+        self.assertEqual(self.give(person).json['coupons']['quantity'],1)
+        with core.app.app_context():
+            core.get_db().execute('UPDATE event_attendees SET number=5,revision=revision+1 WHERE key=?',(person['key'],))
+            core.get_db().commit()
+        repeated=self.scan(person['key'],action='lookup')
+        self.assertEqual(repeated.json['coupons']['quantity'],1)
+        self.assertEqual(repeated.json['coupons']['attendee_number'],301)
+
+    def test_coupon_issuance_requires_eligible_attendee_admin_csrf_and_active_event(self):
+        for paid,printed in ((0,0),(0,1),(1,0)):
+            person=self.create_person(paid=paid,physical_printed=printed)
+            before=self.db_person(person['key'])
+            self.assertEqual(self.give(person).status_code,400)
+            self.assertEqual(self.db_person(person['key']),before)
+        person=self.create_person(paid=1,physical_printed=1)
+        self.assertEqual(self.give(person,event_key='b'*32).status_code,409)
+        payload=dict(action='coupon',ticket='https://iowod4tool.coresite.pro/event-registration/ticket/'+person['key'],event_key=EVENT,approve='yes',quantity=3,revision=1)
+        self.assertEqual(core.app.test_client().post(self.url,data=payload).status_code,403)
+        self.csrf(admin=True)
+        self.assertEqual(self.client.post(self.url,data=payload).status_code,400)
+        with core.app.app_context():
+            self.assertEqual(core.get_db().execute('SELECT COUNT(*) FROM offline_raffle_releases').fetchone()[0],0)
+
+    def test_coupon_receipt_survives_backup_restore_and_prevents_reissue(self):
+        person=self.create_person(paid=1,physical_printed=1)
+        self.assertEqual(self.give(person).status_code,200)
+        with core.app.app_context():
+            backup=core.create_backup()
+            core.get_db().execute('DELETE FROM offline_raffle_releases')
+            core.get_db().commit()
+        pending=Path(core.data_path('restore-pending.zip'))
+        pending.write_bytes(backup.read_bytes())
+        self.assertTrue(launcher.apply_pending_restore(core))
+        repeated=self.give(person)
+        self.assertEqual(repeated.status_code,200,repeated.text)
+        self.assertTrue(repeated.json['already_released'])
+        self.assertEqual(repeated.json['coupons']['quantity'],3)
+        self.assertEqual(self.db_person(person['key'])['released'],0)
+
+    def test_website_record_updates_keep_the_local_coupon_receipt(self):
+        person=self.create_person(paid=1,physical_printed=1)
+        self.assertEqual(self.give(person).status_code,200)
+        before=self.db_person(person['key'])
+        with core.app.app_context():
+            record=core.local_document(before)
+            record['name']='Name updated by website'
+            core.write_local(record,self.event_id)
+            core.get_db().commit()
+        after=self.db_person(person['key'])
+        self.assertEqual(after['key'],before['key'])
+        self.assertEqual(after['created_at'],before['created_at'])
+        self.assertTrue(self.give(person).json['already_released'])
+        self.assertEqual(self.db_person(person['key'])['released'],0)
+
+    def test_upgrade_adds_coupon_storage_without_changing_existing_registrations(self):
+        person=self.create_person(paid=1,physical_printed=1)
+        before=self.db_person(person['key'])
+        with core.app.app_context():
+            core.get_db().execute('DROP TABLE offline_raffle_releases')
+            core.get_db().commit()
+            core.initialize_storage()
+        self.assertEqual(self.db_person(person['key']),before)
+        self.assertEqual(self.give(person).status_code,200)
+
+
 class FinanceTests(RegistrationFixture):
     password='SyntheticFinancePass!'
     base='/event-registration/admin/finance'
@@ -465,9 +598,9 @@ class FinanceTests(RegistrationFixture):
         self.assertNotIn(self.password,json.dumps(data))
         self.assertNotIn('website_admin_password_hash',json.dumps(data))
 
-    def test_money_requires_password_csrf_admin_and_laptop_and_relocks(self):
+    def test_money_requires_password_csrf_admin_and_relocks(self):
         self.assertEqual(core.app.test_client().get(self.base).status_code,403)
-        self.assertEqual(self.client.get(self.base,environ_overrides={'REMOTE_ADDR':'192.168.1.10'}).status_code,403)
+        self.assertEqual(self.client.get(self.base,environ_overrides={'REMOTE_ADDR':'192.168.1.10'}).status_code,200)
         self.assertEqual(self.fee().status_code,403)
         wrong=self.client.post(self.base+'/unlock',headers=self.headers,data=dict(event_key=EVENT,password='Wrong synthetic password'))
         self.assertEqual(wrong.status_code,403)
@@ -479,6 +612,39 @@ class FinanceTests(RegistrationFixture):
         with self.client.session_transaction() as state:state['finance_until']=0
         self.assertEqual(self.fee('300',1).status_code,403)
         self.assertEqual(self.fee('300',1).json['code'],'FINANCE_LOCKED')
+
+    def test_remote_finance_can_unlock_save_and_export_without_website_exchange(self):
+        remote=core.app.test_client();headers=self.csrf(remote,admin=True)
+        address={'REMOTE_ADDR':'192.168.137.20'}
+        self.create_person(paid=1)
+        def post(path,**values):
+            return remote.post(self.base+'/'+path,headers=headers,data=dict(event_key=EVENT,**values),environ_overrides=address)
+        with patch.object(core,'website_request',side_effect=AssertionError('Mobile Finance must stay local')):
+            self.assertEqual(post('fee',amount='100',revision=0).status_code,403)
+            self.assertEqual(post('unlock',password=self.password).status_code,200)
+            self.assertEqual(post('fee',amount='250.50',revision=0).status_code,200)
+            summary=remote.get(self.base,environ_overrides=address).json
+            self.assertEqual(summary['registration_received_cents'],25050)
+            church=summary['churches'][0]
+            self.assertEqual(post('contributions',changes=json.dumps([dict(key=church['key'],amount='50',revision=0)])).status_code,200)
+            with remote.get(self.base+'/report.pdf',environ_overrides=address) as pdf:
+                self.assertEqual(pdf.status_code,200)
+                self.assertTrue(pdf.data.startswith(b'%PDF'))
+            self.assertEqual(post('lock').status_code,200)
+            self.assertEqual(post('fee',amount='300',revision=1).status_code,403)
+        page=remote.get('/event-registration?tab=admin',environ_overrides=address)
+        self.assertIn('id="eventFinanceTab"',page.text)
+        self.assertIn('id="eventFinancePanel"',page.text)
+        self.assertNotIn('id="eventFinanceVerifyWebsite"',page.text)
+
+    def test_remote_finance_cannot_verify_online_or_transfer_website_records(self):
+        remote={'REMOTE_ADDR':'192.168.137.20'}
+        with patch.object(core,'website_request') as website:
+            response=self.client.post(self.base+'/unlock',headers=self.headers,
+                data=dict(event_key=EVENT,password=self.password,verify_website='yes'),environ_overrides=remote)
+            self.assertEqual(response.status_code,403)
+            self.assertEqual(self.client.post('/offline/sync/download/prepare',headers=self.headers,environ_overrides=remote).status_code,403)
+            website.assert_not_called()
 
     def test_first_password_verification_is_explicit_and_cached_only_as_hash(self):
         settings=core.load_settings();settings.pop('website_admin_password_hash');core.save_settings(settings)

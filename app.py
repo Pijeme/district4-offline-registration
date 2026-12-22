@@ -203,6 +203,11 @@ def initialize_storage():
                 id INTEGER PRIMARY KEY, occurred_at TEXT NOT NULL, action TEXT NOT NULL,
                 ticket_key TEXT NOT NULL DEFAULT '', station TEXT NOT NULL DEFAULT '',
                 detail TEXT NOT NULL DEFAULT '');
+            CREATE TABLE IF NOT EXISTS offline_raffle_releases (
+                ticket_key TEXT PRIMARY KEY, event_key TEXT NOT NULL,
+                attendee_number INTEGER NOT NULL CHECK(attendee_number>0),
+                quantity INTEGER NOT NULL CHECK(quantity IN (1,2,3)),
+                released_at TEXT NOT NULL, station TEXT NOT NULL DEFAULT '');
             CREATE TABLE IF NOT EXISTS offline_print_jobs (
                 key TEXT PRIMARY KEY, event_id INTEGER NOT NULL, printer TEXT NOT NULL,
                 state TEXT NOT NULL, items_json TEXT NOT NULL, created_at TEXT NOT NULL,
@@ -238,7 +243,7 @@ def local_response_headers(response):
     response.headers['Cache-Control'] = 'private, no-store'
     response.headers['X-Content-Type-Options'] = 'nosniff'
     response.headers['Referrer-Policy'] = 'same-origin'
-    if request.method == 'POST' and response.status_code < 400 and (request.endpoint or '').startswith('event_'):
+    if request.method == 'POST' and response.status_code < 400 and (request.endpoint or '').startswith('event_') and not getattr(g,'event_audit_handled',False):
         audit(request.endpoint, str(getattr(g,'event_audit_key','') or (request.view_args or {}).get('key', '')))
         get_db().commit()
     return response
@@ -1183,7 +1188,6 @@ def event_image(key,side):
 
 
 def finance_event():
-    require_laptop()
     if not event_admin():abort(403)
     if request.method=='POST':event_guard(admin=True)
     event=event_current()
@@ -1272,6 +1276,7 @@ def event_finance_unlock():
     password=request.form.get('password','')
     if not password or len(password)>256:raise ValueError('Enter the website event-admin password.')
     if request.form.get('verify_website')=='yes':
+        require_laptop()
         # This explicit button action alone may contact the website. Enrolment
         # verifies its current password without downloading or uploading records.
         authorize_website(load_settings().get('website_url',''),password)
@@ -1405,11 +1410,30 @@ def event_status(key):
     return jsonify(ok=True,revision=revision+1,**{field:value})
 
 
+def raffle_coupon_quantity(number):
+    if not isinstance(number,int) or number<1:
+        return None
+    return 3 if number<=100 else 2 if number<=300 else 1
+
+
+def raffle_release_info(person,event_key):
+    saved=get_db().execute('SELECT * FROM offline_raffle_releases WHERE ticket_key=?',(person['key'],)).fetchone()
+    if saved and saved['event_key']!=event_key:
+        abort(409,'This ticket has a raffle record for another event. Ask the laptop administrator to check it.')
+    quantity=raffle_coupon_quantity(person['number'])
+    return dict(quantity=saved['quantity'] if saved else quantity,entitled_quantity=quantity,
+                released=bool(saved),released_at=saved['released_at'] if saved else '',
+                attendee_number=saved['attendee_number'] if saved else person['number'])
+
+
 @app.post('/event-registration/admin/release/scan')
 def event_release_scan():
-    """A signed-in worker's deliberate handover scan approves one local release."""
+    """Look up an ID; record ID and raffle handovers as separate explicit actions."""
     event_guard(admin=True)
-    if request.form.get('approve')!='yes':
+    action=request.form.get('action','id')
+    if action not in ('lookup','id','coupon'):
+        return jsonify(ok=False,error='Choose ID release or raffle coupon release.'),400
+    if action!='lookup' and request.form.get('approve')!='yes':
         return jsonify(ok=False,error='Start Scan to release only when handing over the physical ID.'),400
     ticket=request.form.get('ticket','').strip()
     try:
@@ -1435,17 +1459,34 @@ def event_release_scan():
             (match[1],event['id'])).fetchone()
         if not attendee:
             return jsonify(ok=False,error='This ticket is not registered in this laptop\'s active event. Ask the laptop administrator to check the event and manually download missing registrations.'),404
-        if not (attendee['paid'] and attendee['physical_printed']):
-            return jsonify(ok=False,error='Confirm payment and physical ID printing before releasing this ID.'),400
         person=dict(attendee)
-        already_released=bool(person['released'])
-        if not already_released:
+        coupons=raffle_release_info(person,event['key'])
+        already_released=bool(coupons['released'] if action=='coupon' else person['released'])
+        if action!='lookup' and not already_released and not (person['paid'] and person['physical_printed']):
+            return jsonify(ok=False,error='Confirm payment and physical ID printing before releasing this ID.'),400
+        expected_revision=request.form.get('revision',type=int)
+        if action!='lookup' and not already_released and 'revision' in request.form and expected_revision!=person['revision']:
+            return jsonify(ok=False,error='This attendee changed in another window. Scan again before handing anything over.'),409
+        if action=='id' and not already_released:
             db.execute("UPDATE event_attendees SET released=1,revision=revision+1,updated_at=? WHERE key=?",
                        (utc_now_iso(),person['key']))
             person.update(released=1,revision=person['revision']+1)
+        elif action=='coupon' and not already_released:
+            if expected_revision is None:
+                return jsonify(ok=False,error='Scan the ID and check its current details before releasing raffle coupons.'),400
+            if not coupons['entitled_quantity']:
+                return jsonify(ok=False,error='This attendee needs a valid registration number before raffle coupons can be released.'),400
+            if request.form.get('quantity',type=int)!=coupons['entitled_quantity']:
+                return jsonify(ok=False,error='The coupon quantity changed. Scan again and check the number to hand over.'),409
+            db.execute('INSERT INTO offline_raffle_releases VALUES (?,?,?,?,?,?)',
+                (person['key'],event['key'],person['number'],coupons['entitled_quantity'],utc_now_iso(),request.remote_addr or ''))
+            audit('raffle_coupon_release',person['key'],str(coupons['entitled_quantity'])+' coupons; attendee #'+str(person['number']))
+            g.event_audit_handled=True
+            coupons=raffle_release_info(person,event['key'])
+        if action!='id':g.event_audit_handled=True
         db.commit()
         g.event_audit_key=person['key']
-        return jsonify(ok=True,already_released=already_released,attendee=person)
+        return jsonify(ok=True,action=action,already_released=already_released,attendee=person,coupons=coupons)
     finally:
         if db.in_transaction:
             db.rollback()

@@ -439,7 +439,7 @@
       finally {busy=false;await refreshFinance();controls();}
     });
     $('eventFinanceUnlock').addEventListener('click',()=>{
-      $('eventFinancePassword').value='';$('eventFinanceVerifyWebsite').checked=!model.password_verified;
+      $('eventFinancePassword').value='';if($('eventFinanceVerifyWebsite'))$('eventFinanceVerifyWebsite').checked=!model.password_verified;
       error('eventFinanceUnlockError','');unlockDialog.showModal();$('eventFinancePassword').focus();
     });
     $('eventFinanceUnlockClose').addEventListener('click',()=>unlockDialog.close());
@@ -448,9 +448,9 @@
       event.preventDefault();if(busy)return;
       busy=true;generation++;$('eventFinanceUnlockSubmit').disabled=true;controls();error('eventFinanceUnlockError','');
       try {
-        await post(financePanel.dataset.url+'/unlock',data({password:$('eventFinancePassword').value,verify_website:$('eventFinanceVerifyWebsite').checked?'yes':'no'}));
+        await post(financePanel.dataset.url+'/unlock',data({password:$('eventFinancePassword').value,verify_website:$('eventFinanceVerifyWebsite')?.checked?'yes':'no'}));
         unlockDialog.close();status.textContent='Finance editing unlocked for 15 minutes.';
-      }catch(failure){error('eventFinanceUnlockError',failure.message);if(failure.code==='VERIFY_WEBSITE')$('eventFinanceVerifyWebsite').checked=true;}
+      }catch(failure){error('eventFinanceUnlockError',failure.message);if(failure.code==='VERIFY_WEBSITE'&&$('eventFinanceVerifyWebsite'))$('eventFinanceVerifyWebsite').checked=true;}
       finally {$('eventFinancePassword').value='';busy=false;$('eventFinanceUnlockSubmit').disabled=false;await refreshFinance();controls();}
     });
     $('eventFinanceLock').addEventListener('click',async()=>{
@@ -477,31 +477,54 @@
     const video=$('eventReleaseVideo'),start=$('eventReleaseScanStart'),stop=$('eventReleaseScanStop');
     const status=$('eventReleaseScanStatus'),result=$('eventReleaseScanResult');
     const canvas=document.createElement('canvas'),context=canvas.getContext('2d',{willReadFrequently:true});
-    let stream=null,frameTimer=null,generation=0,saving=false;
+    const idButton=$('eventReleaseScanID'),couponButton=$('eventReleaseScanCoupon');
+    let stream=null,frameTimer=null,generation=0,saving=false,model=null,scannedTicket='';
+    function releaseControls() {
+      const eligible=!!model?.attendee.paid&&!!model?.attendee.physical_printed;
+      idButton.disabled=saving||!eligible||!!model?.attendee.released;
+      couponButton.disabled=saving||!eligible||!!model?.coupons.released||!model?.coupons.entitled_quantity;
+    }
+    function renderRelease(data) {
+      model=data;
+      const person=data.attendee,coupons=data.coupons,quantity=coupons.quantity;
+      $('eventReleaseScanName').textContent=person.name;
+      $('eventReleaseScanDetails').textContent='#'+person.number+' · Area '+person.area+' · '+person.church;
+      $('eventReleaseScanIDStatus').textContent=person.released?'Physical ID already released.':'Physical ID not yet released.';
+      $('eventReleaseScanQuantity').textContent=quantity?quantity+' raffle coupon'+(quantity===1?'':'s'):'Coupon quantity unavailable';
+      $('eventReleaseScanCouponStatus').textContent=coupons.released?'Already handed over. No additional coupons are due.':'Hand over the displayed quantity, then confirm below.';
+      idButton.textContent=person.released?'ID already released':'Release ID';
+      couponButton.textContent=coupons.released?'Coupons already released':'Release '+(quantity||'')+' raffle coupon'+(quantity===1?'':'s');
+      result.hidden=false;releaseControls();
+    }
     function stopCamera() {
       generation++;clearTimeout(frameTimer);
       if (stream) stream.getTracks().forEach(track=>track.stop());
       stream=null;video.srcObject=null;video.hidden=true;stop.hidden=true;
-      start.disabled=saving;
+      start.disabled=saving;releaseControls();
     }
-    async function approve(ticket) {
+    async function requestRelease(action,ticket=scannedTicket) {
+      if(saving||!ticket||(action!=='lookup'&&!model))return;
+      const payload={ticket,event_key:releaseScanner.dataset.eventKey,action};
+      if(action!=='lookup')Object.assign(payload,{approve:'yes',revision:model.attendee.revision});
+      if(action==='coupon')payload.quantity=model.coupons.entitled_quantity;
       saving=true;stopCamera();start.disabled=true;
-      status.textContent='Saving physical ID release on the laptop…';
+      status.textContent=action==='lookup'?'Checking the scanned ID on the laptop…':'Saving '+(action==='id'?'physical ID':'raffle coupon')+' handover…';
       try {
-        const data=await post(releaseScanner.dataset.url,formData({ticket,event_key:releaseScanner.dataset.eventKey,approve:'yes'}));
-        const person=data.attendee;
-        $('eventReleaseScanName').textContent=person.name;
-        $('eventReleaseScanDetails').textContent='#'+person.number+' · Area '+person.area+' · '+person.church;
-        result.hidden=false;result.dataset.state='success';
-        status.textContent=data.already_released?'Already released. No status change was needed.':'✓ Released — physical ID handover saved.';
+        const data=await post(releaseScanner.dataset.url,formData(payload));
+        scannedTicket=ticket;renderRelease(data);
+        if(action==='lookup')status.textContent=!data.attendee.paid||!data.attendee.physical_printed?'Payment and physical printing must be confirmed before either handover.':data.attendee.released&&data.coupons.released?'ID and raffle coupons already released. No additional handovers are due.':'Choose ID release or raffle coupon release below.';
+        else if(action==='id')status.textContent=data.already_released?'ID already released. No status change was needed.':'✓ Released — physical ID handover saved.';
+        else status.textContent=(data.already_released?'Already released: ':'✓ Raffle coupons released: ')+data.coupons.quantity+'.';
       } catch (failure) {
-        status.textContent=failure.message+' Release was not confirmed here. Check the attendee list before trying again.';
-        result.hidden=true;
+        status.textContent=failure.message+(action==='lookup'?' No handover was confirmed.':' Handover was not confirmed here. Scan again and check the saved status before handing out anything else.');
+        model=null;scannedTicket='';result.hidden=true;
       } finally {
-        saving=false;start.disabled=false;start.textContent='Scan next ID';
+        saving=false;start.disabled=false;start.textContent='Scan next ID';releaseControls();
         refreshProgress();
       }
     }
+    idButton.addEventListener('click',()=>{if(!idButton.disabled)requestRelease('id');});
+    couponButton.addEventListener('click',()=>{if(!couponButton.disabled)requestRelease('coupon');});
     function scanFrame(current) {
       if (current!==generation || !releaseScanner.open || document.hidden) return;
       try {
@@ -511,7 +534,7 @@
           context.drawImage(video,0,0,canvas.width,canvas.height);
           const pixels=context.getImageData(0,0,canvas.width,canvas.height);
           const code=window.jsQR(pixels.data,pixels.width,pixels.height,{inversionAttempts:'dontInvert'});
-          if (code?.data) {approve(code.data);return;}
+          if (code?.data) {requestRelease('lookup',code.data);return;}
         }
         frameTimer=setTimeout(()=>scanFrame(current),180);
       } catch (_) {
@@ -521,7 +544,7 @@
     start.addEventListener('click',async()=>{
       if (saving) return;
       stopCamera();const current=generation;
-      start.disabled=true;result.hidden=true;status.textContent='Opening the rear camera…';
+      start.disabled=true;model=null;scannedTicket='';releaseControls();result.hidden=true;status.textContent='Opening the rear camera…';
       try {
         if (!navigator.mediaDevices?.getUserMedia) throw new Error('Camera access needs the laptop’s secure HTTPS address and a trusted certificate. Open Camera help below.');
         if (typeof window.jsQR!=='function') throw new Error('The QR reader did not load. Reload Admin from the laptop and try again.');
@@ -530,7 +553,7 @@
         stream=camera;video.srcObject=stream;video.hidden=false;
         await video.play();
         if (current!==generation) return;
-        stop.hidden=false;status.textContent='Point at the ID QR as you hand over the card. A scan approves release.';
+        stop.hidden=false;status.textContent='Point at the ID QR. Check the attendee, then choose what to release.';
         scanFrame(current);
       } catch (failure) {
         if (current!==generation) return;
@@ -539,7 +562,7 @@
       }
     });
     $('eventScanRelease').addEventListener('click',()=>{
-      if (!saving) {result.hidden=true;status.textContent='Ready. Start the camera when handing over an ID.';start.textContent='Start scan to approve release';}
+      if (!saving) {model=null;scannedTicket='';result.hidden=true;releaseControls();status.textContent='Ready. Start the camera to look up an ID.';start.textContent='Start QR scan';}
       releaseScanner.showModal();
     });
     stop.addEventListener('click',()=>{stopCamera();status.textContent='Camera stopped. No ID was submitted.';});
